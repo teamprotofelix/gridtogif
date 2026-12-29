@@ -584,3 +584,66 @@ class WorkspaceTests(unittest.TestCase):
         inspect(False, True)
         self.assertIsNone(first.override.measured)
         self.assertEqual(snapshot([first])[0].settings.measured, original.measured)
+
+    def test_confidence_gates_apply_and_keyboard(self):
+        from app import GridDialog
+        from guides import Confidence
+        from test_confidence import broken_sheet
+        from worklist import GridOverride
+
+        app = self.app
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+
+        def inspect(item, level):
+            errors = []
+            observed = []
+            deadline = time.monotonic() + 5
+
+            def finish(dialog):
+                if dialog.analysis_job is not None and time.monotonic() < deadline:
+                    self.root.after(20, finish, dialog)
+                    return
+                try:
+                    observed.append(dialog.assessment.confidence)
+                    self.assertIn(level.value, dialog.verdict['text'])
+                    self.assertIsNone(item.override)
+                    if level is Confidence.HOLD:
+                        self.assertIsNone(dialog.dimensions)
+                        self.assertTrue(dialog.apply_btn.instate(['disabled']))
+                        dialog.ok()
+                        self.assertIsNone(dialog.result)
+                        dialog.values[0].set('1')
+                        self.assertTrue(dialog.apply_btn.instate(['!disabled']))
+                        self.assertIsNone(dialog.assessment)
+                        dialog.cancel()
+                    else:
+                        with patch('app.messagebox.askyesno', return_value=False) as confirm:
+                            dialog.ok()
+                            confirm.assert_called_once()
+                            self.assertIsNone(dialog.result)
+                        dialog.values[1].set('2')
+                        with patch('app.messagebox.askyesno', return_value=True) as confirm:
+                            dialog.ok()
+                            confirm.assert_called_once()
+                except Exception as exc:
+                    errors.append(exc)
+                    if dialog.winfo_exists():
+                        dialog.cancel()
+
+            def start():
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+                dialog.auto_btn.invoke()
+                self.root.after(20, finish, dialog)
+
+            self.root.after(80, start)
+            length = 4 if level is Confidence.REVIEW else 10
+            dialog = GridDialog(self.root, item, app.settings(), broken_sheet(length))
+            if errors:
+                raise errors[0]
+            self.assertEqual(observed, [level])
+            return dialog.result
+
+        self.assertEqual(inspect(first, Confidence.REVIEW), GridOverride(0, 2, 6, 2))
+        self.assertIsNone(inspect(second, Confidence.HOLD))

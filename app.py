@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import grid_layout, save_gif, single_destination
-from guides import boundary_points, detect_measured, suggest, viewport
+from guides import Confidence, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import Settings, Update, apply_update, explain_failure, run_jobs, snapshot, targets
 from worklist import GridOverride, WorkList, folder_images
@@ -32,6 +32,7 @@ class GridDialog(simpledialog.Dialog):
         self.point = 0
         self.origin = None
         self.analysis_job = None
+        self.assessment = None
         super().__init__(parent, '이 파일만 조정')
 
     def body(self, master):
@@ -75,13 +76,15 @@ class GridDialog(simpledialog.Dialog):
         self.suggest_btn = ttk.Button(controls, text='추천값 미리보기', width=-1,
                                       command=self.analyze)
         self.suggest_btn.pack(side='right')
+        self.verdict = ttk.Label(master, wraplength=650)
+        self.verdict.pack(anchor='w')
         self.note = ttk.Label(master, style='Muted.TLabel', wraplength=650)
         self.note.pack(anchor='w', pady=5)
         self.note.configure(text='100% · 드래그로 이동 · 붉은 영역은 저장에서 제외됩니다.')
         self.canvas = tk.Canvas(master, bg=PANEL, highlightthickness=0, cursor='fleur',
                                 width=min(760, self.winfo_screenwidth()-80),
-                                height=max(140, min(380, self.winfo_screenheight()-370,
-                                                    self.parent.winfo_height()-330)))
+                                height=max(140, min(380, self.winfo_screenheight()-400,
+                                                    self.parent.winfo_height()-360)))
         self.canvas.pack(fill='both', expand=True)
         nav = ttk.Frame(master)
         nav.pack(fill='x', pady=(6, 0))
@@ -97,7 +100,29 @@ class GridDialog(simpledialog.Dialog):
         self.canvas.bind('<ButtonPress-1>', self.begin_drag)
         self.canvas.bind('<B1-Motion>', self.drag)
         for var in self.values:
-            var.trace_add('write', self.redraw)
+            var.trace_add('write', self.edit_draft)
+
+    def edit_draft(self, *_):
+        if self.assessment:
+            if self.assessment.confidence is Confidence.REVIEW:
+                # The inferred dimensions still need approval after a margin edit.
+                self.verdict.configure(text='수동 조정 · 인식한 행·열을 확인하세요.', foreground='#ffd15f')
+            else:
+                self.assessment = None
+                self.verdict.configure(text='수동 조정 · 자동 인식 평가가 해제되었습니다.', foreground=MUTED)
+            self.note.configure(text='잘림 영역을 확인한 후 적용하세요.')
+            if self.analysis_job is None:
+                self.apply_btn.configure(state='normal')
+        self.redraw()
+
+    def show_assessment(self, result):
+        self.assessment = result
+        held = result.confidence is Confidence.HOLD
+        self.apply_btn.configure(state='disabled' if held else 'normal')
+        color = ACCENT if result.confidence is Confidence.HIGH else '#ffd15f'
+        self.verdict.configure(text=result.message, foreground=color)
+        if held:
+            self.note.configure(text='기존 설정을 유지합니다. 수동 조정하거나 취소하세요.')
 
     def sync_measurement(self):
         for field in self.inputs:
@@ -115,8 +140,8 @@ class GridDialog(simpledialog.Dialog):
         self.measured = None
         self.sync_measurement()
         if self.image is not None:
+            self.edit_draft()
             self.note.configure(text='모든 경계에 균일한 외곽과 간격을 적용합니다.')
-            self.redraw()
 
     def show_dimensions(self):
         rows, cols = self.dimensions or (self.common.rows, self.common.cols)
@@ -186,6 +211,7 @@ class GridDialog(simpledialog.Dialog):
     def analyze(self, auto=False):
         if self.analysis_job is not None:
             return
+        self.apply_btn.configure(state='disabled')
         self.uniform_btn.configure(state='disabled')
         self.auto_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
@@ -197,7 +223,7 @@ class GridDialog(simpledialog.Dialog):
 
         def worker():
             try:
-                candidate = detect_measured(image) if auto else suggest(image, rows, cols)
+                candidate = assess_grid(image) if auto else suggest(image, rows, cols)
                 results.put((candidate, None))
             except Exception as exc:
                 results.put((None, str(exc) or type(exc).__name__))
@@ -209,6 +235,8 @@ class GridDialog(simpledialog.Dialog):
                 self.analysis_job = self.after(30, receive)
                 return
             self.analysis_job = None
+            held = self.assessment and self.assessment.confidence is Confidence.HOLD
+            self.apply_btn.configure(state='disabled' if held else 'normal')
             self.auto_btn.configure(state='normal')
             self.uniform_btn.configure(state='normal')
             self.sync_measurement()
@@ -220,6 +248,11 @@ class GridDialog(simpledialog.Dialog):
                 self.note.configure(text='입력값이 바뀌어 추천을 취소했습니다.')
             else:
                 if auto:
+                    result = candidate
+                    candidate = result.grid
+                    if candidate is None:
+                        self.show_assessment(result)
+                        return
                     self.dimensions = candidate.dimensions
                     self.show_dimensions()
                     self.point = 0
@@ -233,12 +266,15 @@ class GridDialog(simpledialog.Dialog):
                         self.values[1].set(str(min(candidate.gaps(candidate.xs)
                                                    + candidate.gaps(candidate.ys))))
                         self.sync_measurement()
+                        self.show_assessment(result)
                         return
                     self.sync_measurement()
                     candidate = margins
                 outer, gap = candidate
                 self.values[0].set(str(outer))
                 self.values[1].set(str(gap))
+                if auto:
+                    self.show_assessment(result)
                 self.note.configure(text=f'추천 외곽 {outer}px · 간격 {gap}px — 확인 후 이 파일에 적용하세요.')
 
         threading.Thread(target=worker, name='grid-analysis', daemon=True).start()
@@ -255,8 +291,9 @@ class GridDialog(simpledialog.Dialog):
         ttk.Button(row, text='공통값으로 복귀', command=self.reset,
                    state='normal' if self.item.override else 'disabled').pack(side='left')
         ttk.Button(row, text='취소', width=-1, command=self.cancel).pack(side='right')
-        ttk.Button(row, text='이 파일에 적용', width=-1, style='Primary.TButton',
-                   command=self.ok).pack(side='right', padx=6)
+        self.apply_btn = ttk.Button(row, text='이 파일에 적용', width=-1, style='Primary.TButton',
+                                    command=self.ok)
+        self.apply_btn.pack(side='right', padx=6)
         self.bind('<Return>', self.ok)
         self.bind('<Escape>', self.cancel)
 
@@ -265,11 +302,18 @@ class GridDialog(simpledialog.Dialog):
         self.cancel()
 
     def validate(self):
+        if self.analysis_job is not None or self.apply_btn.instate(['disabled']):
+            return False
         try:
             values, _ = self.draft()
             if self.dimensions and self.common.limit > values.rows * values.cols:
                 messagebox.showerror('프레임 수 오류', '공통 프레임 수를 줄이거나 0으로 설정하세요.', parent=self)
                 return False
+            if self.assessment and self.assessment.confidence is Confidence.REVIEW:
+                if not messagebox.askyesno('분할 확인', self.assessment.reason +
+                                           '\n잘림 영역을 확인하셨나요? 이 파일에 적용할까요?',
+                                           default='no', parent=self):
+                    return False
             self.result = values
         except ValueError:
             messagebox.showerror('보정 오류', '행·열에 맞게 외곽과 간격을 0~2000px로 입력하세요.', parent=self)

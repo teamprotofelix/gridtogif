@@ -1,11 +1,12 @@
 """Reproducible grid experiment. Optional photo paths are read locally only."""
 import argparse
+from collections import Counter
 from io import BytesIO
 from random import Random
 
 from PIL import Image, ImageDraw, ImageOps
 
-from guides import detect_grid, suggest
+from guides import Confidence, assess_grid, detect_grid, suggest
 
 
 def synthetic():
@@ -81,14 +82,34 @@ def evaluate(cases, *, auto=False):
     return total, offers, hits, negatives, false_positives
 
 
+def evaluate_confidence(cases):
+    """Count all proposals, including unexpected nonuniform cuts."""
+    counts = Counter()
+    for image, rows, cols, expected in cases:
+        result = assess_grid(image)
+        counts[result.confidence] += 1
+        if result.grid:
+            if not expected or result.grid.dimensions != (rows, cols) or result.grid.uniform() != expected:
+                counts['wrong'] += 1
+    return counts[Confidence.HIGH], counts[Confidence.REVIEW], counts[Confidence.HOLD], counts['wrong']
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('paths', nargs='*')
-    parser.add_argument('--auto', action='store_true', help='Infer dimensions and require exact matches')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--confidence', action='store_true', help='Count high, review, held and incorrect grids')
+    mode.add_argument('--auto', action='store_true', help='Infer dimensions and require exact matches')
     args = parser.parse_args()
     paths = args.paths
-    print('set, total, recommended, correct, no_grid, false_positive')
-    print('synthetic', *evaluate(synthetic(), auto=args.auto))
+    sets = [('synthetic', synthetic())]
     if paths:
-        print('photos', *evaluate(photos(paths), auto=args.auto))
-        print('gapless', *evaluate(photos(paths, gapless=True), auto=args.auto))
+        sets.extend([('photos', photos(paths)), ('gapless', photos(paths, gapless=True))])
+    if args.confidence:
+        print('set, high, review, held, wrong_proposals')
+        for name, cases in sets:
+            print(name, *evaluate_confidence(cases))
+    else:
+        print('set, total, recommended, correct, no_grid, false_positive')
+        for name, cases in sets:
+            print(name, *evaluate(cases, auto=args.auto))
