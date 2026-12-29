@@ -50,3 +50,22 @@ class ConfidenceTests(unittest.TestCase):
         image = broken_sheet(0)
         image.paste((255, 255, 255, 0), (48, 0, 51, 11))
         self.assertIs(assess_grid(image).confidence, Confidence.HOLD)
+
+    def test_neutral_dividers_with_chroma_bleed(self):
+        for color, tint in [('black', (8, 4, 38)), ('white', (247, 251, 217))]:
+            with self.subTest(color=color):
+                image, boxes = sheet((3, 5), (2,), (2, 4, 1, 3), color=color)
+                # More than 1/16 of the samples are tinted on each axis.
+                image.paste(tint, (50, 4, 53, 23))
+                image.paste(tint, (2, 42, 42, 44))
+                result = assess_grid(image)
+                self.assertIs(result.confidence, Confidence.HIGH)
+                self.assertEqual(result.grid.layout(image.size, 2, 3).boxes, boxes)
+                image.paste((0, 0, 0, 0), (50, 4, 53, 23))
+                self.assertIs(assess_grid(image).confidence, Confidence.HOLD)
+
+    def test_tinted_texture_is_not_a_divider(self):
+        for tint in [(0, 0, 60), (30, 30, 30)]:
+            image, _ = sheet((3,), (2,), (0, 0, 0, 0), color='black')
+            image.paste(tint, (48, 0, 51, 25))
+            self.assertIs(assess_grid(image).confidence, Confidence.HOLD)
