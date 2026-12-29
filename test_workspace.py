@@ -479,3 +479,52 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(second.override)
         self.assertEqual(app.request.settings.outer, 5)
         self.assertEqual(app.request.settings.gutter, 4)
+
+    def test_auto_grid_preview_and_mixed_batch(self):
+        from app import GridDialog
+        from worklist import GridOverride
+        app = self.app
+        sheet = Image.new('RGB', (86, 42), 'white')
+        for n in range(8):
+            x, y = n % 4 * 22, n // 4 * 22
+            sheet.paste((40+n*15, 80, 170), (x, y, x+20, y+20))
+        sheet.save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+
+        def inspect(approve):
+            deadline = time.monotonic() + 5
+            observed = []
+
+            def finish(dialog):
+                if dialog.analysis_job is not None and time.monotonic() < deadline:
+                    self.root.after(20, finish, dialog)
+                    return
+                observed.append((first.override, dialog.dimensions))
+                if approve:
+                    dialog.ok()
+                else:
+                    dialog.cancel()
+
+            def start():
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+                dialog.auto_btn.invoke()
+                self.root.after(20, finish, dialog)
+
+            self.root.after(80, start)
+            app.adjust_btn.invoke()
+            self.assertEqual(observed, [(None, (2, 4))])
+
+        inspect(False)
+        self.assertIsNone(first.override)
+        inspect(True)
+        self.assertEqual(first.override, GridOverride(0, 2, 2, 4))
+        self.assertEqual((app.request.settings.rows, app.request.settings.cols), (2, 4))
+        self.assertIsNone(second.override)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save()
+            self.wait_batch()
+        self.assertEqual(second.job.settings, app.settings())
+        with Image.open(first.result) as gif:
+            self.assertEqual((gif.size, gif.n_frames), ((20, 20), 8))

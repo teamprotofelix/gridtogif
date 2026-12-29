@@ -17,8 +17,13 @@ def folder_images(folder):
 class GridOverride:
     outer: int
     gutter: int
+    rows: int | None = None
+    cols: int | None = None
 
     def __post_init__(self):
+        if (self.rows, self.cols) != (None, None) and not all(
+                type(v) is int and 1 <= v <= 12 for v in (self.rows, self.cols)):
+            raise ValueError('행과 열은 각각 1~12 사이여야 합니다.')
         if not all(type(v) is int and 0 <= v <= 2000 for v in (self.outer, self.gutter)):
             raise ValueError('외곽과 간격은 각각 0~2000px 사이여야 합니다.')
 
@@ -39,7 +44,9 @@ class Item:
     def effective(self, common):
         if self.override is None:
             return common
-        return replace(common, outer=self.override.outer, gutter=self.override.gutter)
+        return replace(common, rows=self.override.rows or common.rows,
+                       cols=self.override.cols or common.cols,
+                       outer=self.override.outer, gutter=self.override.gutter)
 
 
 class WorkList:

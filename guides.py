@@ -94,6 +94,10 @@ def suggest(image, rows, cols):
         if not bands:
             return None
         axes.append((lines, bands, count))
+    return _measure(axes)
+
+
+def _measure(axes):
     color = axes[0][1][0][2]
     edges, widths = [], []
     for lines, bands, _ in axes:
@@ -116,3 +120,46 @@ def suggest(image, rows, cols):
             if abs(end-b) > 1 or abs(end-gap-a) > 1:
                 return None
     return outer, gap
+
+
+def _hidden_dividers(lines, bands, count, outer, gap):
+    # Compression can hide alternate dividers. Check the median line colors
+    # again without the strict flatness test at half and third intervals.
+    color = bands[0][2]
+    pitch = (len(lines) - 2*outer + gap) // count
+    for parts in (2, 3):
+        matches = 0
+        for cell in range(count):
+            for step in range(1, parts):
+                middle = round(outer + (cell + step/parts)*pitch - gap/2)
+                start = middle - gap//2
+                close = sum(_distance(pixel, color) < 42
+                            for pixel, _ in lines[start:start+gap])
+                if close > .86*gap:
+                    matches += 1
+        if matches >= .75*count*(parts-1):
+            return True
+    return False
+
+
+def detect_grid(image):
+    """Return (rows, cols, outer, gutter) only for one consistent grid."""
+    if max(image.size) > 65535:
+        return None
+    if image.mode != 'RGBA':
+        image = image.convert('RGBA')
+    axes = []
+    for horizontal in (True, False):
+        lines = _profile(image, horizontal)
+        candidates = []
+        for count in range(2, 13):
+            bands = _bands(lines, count)
+            if bands:
+                candidates.append((lines, bands, count))
+        if len(candidates) != 1:
+            return None
+        axes.append(candidates[0])
+    margins = _measure(axes)
+    if not margins or any(_hidden_dividers(*axis, *margins) for axis in axes):
+        return None
+    return axes[0][2], axes[1][2], *margins
