@@ -30,7 +30,7 @@ class Preset:
                 and 0 <= s.outer <= 2000 and 0 <= s.gutter <= 2000
                 and 20 <= s.duration <= 10000 and s.duration % 10 == 0
                 and 0 <= s.max_side <= 8192 and 0 <= s.limit <= s.rows * s.cols
-                and s.background in ('white', 'black')):
+                and s.measured is None and s.background in ('white', 'black')):
             raise ValueError('프리셋 설정값이 올바르지 않습니다.')
 
 
@@ -64,6 +64,8 @@ def save_preset(path, name, preset):
     values = load_presets(path)
     values[name] = preset
     data = {'version': 1, 'presets': {key: asdict(value) for key, value in values.items()}}
+    for entry in data['presets'].values():
+        entry['settings'].pop('measured')
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:

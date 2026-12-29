@@ -1,6 +1,8 @@
 """Pixel-accurate grid inspection, independent of Tk."""
 from PIL import Image, ImageDraw
 
+from gif_grid import MeasuredGrid
+
 
 def boundary_points(layout):
     """Visit every grid intersection, including the four outer corners."""
@@ -122,34 +124,50 @@ def _measure(axes):
     return outer, gap
 
 
-def _hidden_dividers(lines, bands, count, outer, gap):
-    # Compression can hide alternate dividers. Check the median line colors
-    # again without the strict flatness test at half and third intervals.
-    color = bands[0][2]
-    pitch = (len(lines) - 2*outer + gap) // count
+def _hidden_dividers(lines, spans, color, gap):
+    # Reject repeated weak lines missed by the strict flatness test.
     for parts in (2, 3):
         matches = 0
-        for cell in range(count):
+        for left, right in spans:
             for step in range(1, parts):
-                middle = round(outer + (cell + step/parts)*pitch - gap/2)
+                middle = round(left + step/parts*(right-left+gap) - gap/2)
                 start = middle - gap//2
                 close = sum(_distance(pixel, color) < 42
                             for pixel, _ in lines[start:start+gap])
                 if close > .86*gap:
                     matches += 1
-        if matches >= .75*count*(parts-1):
+        if matches >= .75*len(spans)*(parts-1):
             return True
     return False
 
 
-def detect_grid(image):
-    """Return (rows, cols, outer, gutter) only for one consistent grid."""
+def _content_intervals(lines, bands, color):
+    if any(_distance(pixel, color) > 22 for _, _, pixel in bands):
+        return None
+    first = _edge(lines, color)
+    last = _edge(reversed(lines), color)
+    if max(first, last) > 64:
+        return None
+    starts = [first] + [b for _, b, _ in bands]
+    ends = [a for a, _, _ in bands] + [len(lines)-last]
+    spans = tuple(zip(starts, ends))
+    sizes = [b-a for a, b in spans]
+    if min(sizes) < 8 or max(sizes)-min(sizes) > 1:
+        return None
+    gap = min(b-a for a, b, _ in bands)
+    if _hidden_dividers(lines, spans, color, gap):
+        return None
+    return spans
+
+
+def detect_measured(image):
+    """Measure each straight divider and each outside edge independently."""
     if max(image.size) > 65535:
         return None
     if image.mode != 'RGBA':
         image = image.convert('RGBA')
     axes = []
-    for horizontal in (True, False):
+    for horizontal in (False, True):
         lines = _profile(image, horizontal)
         candidates = []
         for count in range(2, 13):
@@ -159,7 +177,38 @@ def detect_grid(image):
         if len(candidates) != 1:
             return None
         axes.append(candidates[0])
-    margins = _measure(axes)
-    if not margins or any(_hidden_dividers(*axis, *margins) for axis in axes):
+    color = axes[0][1][0][2]
+    xs, ys = (_content_intervals(lines, bands, color) for lines, bands, _ in axes)
+    if not xs or not ys:
         return None
-    return axes[0][2], axes[1][2], *margins
+    if _equal_cells(xs, ys):
+        return MeasuredGrid(image.size, xs, ys)
+
+    # JPEG noise can shift an outside edge by one pixel. Only correct the
+    # outside edges when the uniform model fits without moving any divider.
+    margins = _measure(axes)
+    if margins:
+        outer, gap = margins
+        xs = _correct_edges(xs, image.width, outer)
+        ys = _correct_edges(ys, image.height, outer)
+        grid = MeasuredGrid(image.size, xs, ys)
+        if _equal_cells(xs, ys) and grid.uniform() == (outer, gap):
+            return grid
+    return None
+
+
+def _equal_cells(xs, ys):
+    return all(len({b-a for a, b in spans}) == 1 for spans in (xs, ys))
+
+
+def _correct_edges(spans, length, outer):
+    return ((outer, spans[0][1]), *spans[1:-1], (spans[-1][0], length-outer))
+
+
+def detect_grid(image):
+    """Report only grids expressible by a single outer width and gap."""
+    grid = detect_measured(image)
+    margins = grid.uniform() if grid else None
+    if margins:
+        return (*grid.dimensions, *margins)
+    return None

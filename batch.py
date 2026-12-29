@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from gif_grid import (OutputLimitError, load_image, grid_layout, frame_order, publish_new,
+from gif_grid import (MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
                       staged_output, validate_output, write_gif)
 
 
@@ -22,9 +22,13 @@ class Settings:
     pingpong: bool
     infinite: bool
     background: str
+    measured: MeasuredGrid | None = None
 
     def plan(self, image):
-        layout = grid_layout(*image.size, self.rows, self.cols, self.outer, self.gutter)
+        if self.measured:
+            layout = self.measured.layout(image.size, self.rows, self.cols)
+        else:
+            layout = grid_layout(*image.size, self.rows, self.cols, self.outer, self.gutter)
         order = frame_order(layout, self.column_first, self.reverse, self.limit, self.pingpong)
         validate_output(layout, order, self.duration, self.max_side)
         return layout, order

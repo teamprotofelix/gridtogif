@@ -16,6 +16,48 @@ class Layout:
     cols: int
 
 
+@dataclass(frozen=True)
+class MeasuredGrid:
+    """Half-open content intervals in original, EXIF-oriented pixels."""
+    source_size: tuple[int, int]
+    xs: tuple[tuple[int, int], ...]
+    ys: tuple[tuple[int, int], ...]
+
+    @property
+    def dimensions(self):
+        return len(self.ys), len(self.xs)
+
+    @property
+    def edges(self):
+        w, h = self.source_size
+        return self.xs[0][0], self.ys[0][0], w-self.xs[-1][1], h-self.ys[-1][1]
+
+    @staticmethod
+    def gaps(spans):
+        return tuple(b[0]-a[1] for a, b in zip(spans, spans[1:]))
+
+    def description(self):
+        def fmt(values):
+            return '/'.join(map(str, values))
+        return (f'외곽(좌/상/우/하) {fmt(self.edges)}px · '
+                f'세로선 {fmt(self.gaps(self.xs))}px · 가로선 {fmt(self.gaps(self.ys))}px')
+
+    def layout(self, size, rows, cols):
+        if size != self.source_size or (rows, cols) != self.dimensions:
+            raise ValueError('원본 크기 또는 배열이 바뀌었습니다. 공통값으로 복귀 후 다시 인식하세요.')
+        boxes = tuple((x, y, right, bottom)
+                      for y, bottom in self.ys for x, right in self.xs)
+        cell = tuple(spans[0][1]-spans[0][0] for spans in (self.xs, self.ys))
+        return Layout(boxes, cell, (0, 0), rows, cols)
+
+    def uniform(self):
+        outer = self.xs[0][0]
+        gap = self.gaps(self.xs)[0]
+        if len(set(self.edges)) == 1 and len(set(self.gaps(self.xs)+self.gaps(self.ys))) == 1:
+            return outer, gap
+        return None
+
+
 def load_image(path):
     with Image.open(path) as source:
         if getattr(source, 'n_frames', 1) != 1:
