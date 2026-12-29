@@ -1,4 +1,7 @@
 """Pixel-accurate grid inspection, independent of Tk."""
+from dataclasses import dataclass
+from enum import Enum
+
 from PIL import Image, ImageDraw
 
 from gif_grid import MeasuredGrid
@@ -160,10 +163,74 @@ def _content_intervals(lines, bands, color):
     return spans
 
 
-def detect_measured(image):
-    """Measure each straight divider and each outside edge independently."""
+class Confidence(Enum):
+    HIGH = '높음'
+    REVIEW = '확인 필요'
+    HOLD = '보류'
+
+
+@dataclass(frozen=True)
+class Assessment:
+    confidence: Confidence
+    reason: str
+    grid: MeasuredGrid | None = None
+
+    @property
+    def message(self):
+        return f'신뢰도 {self.confidence.value} · {self.reason}'
+
+
+def _samples(start, end):
+    """At most 32 evenly spaced samples per cell, including both ends."""
+    count = min(32, end-start)
+    return [start + i*(end-start-1)//(count-1) for i in range(count)]
+
+
+def _check_segments(image, grid, color, corrected=False):
+    # Global profiles can hide a break in one cell. Sample the complete
+    # thickness of each strip and the content immediately on both sides.
+    pixels = image.load()
+    warning = '바깥 경계를 1px 보정했습니다.' if corrected else ''
+    for horizontal, spans, across, length in (
+            (False, grid.xs, grid.ys, image.width),
+            (True, grid.ys, grid.xs, image.height)):
+        starts = [0] + [b for _, b in spans]
+        ends = [a for a, _ in spans] + [length]
+        for index, (start, end) in enumerate(zip(starts, ends)):
+            if start == end:
+                continue
+            axis = '가로선' if horizontal else '세로선'
+            label = f'{index}번째 {axis}'
+            if start == 0:
+                label = '위쪽 외곽' if horizontal else '왼쪽 외곽'
+            elif end == length:
+                label = '아래쪽 외곽' if horizontal else '오른쪽 외곽'
+            for a, b in across:
+                points = _samples(a, b)
+                for pos in range(start, end):
+                    matches = 0
+                    for t in points:
+                        pixel = pixels[t, pos] if horizontal else pixels[pos, t]
+                        matches += pixel[3] >= 248 and _distance(pixel[:3], color) <= 42
+                    if matches < .8*len(points):
+                        return Assessment(Confidence.HOLD, f'{label} 일부가 끊겨 분할을 보류했습니다.')
+                    if matches < .95*len(points):
+                        warning = f'{label} 일부의 색이 고르지 않습니다.'
+                for pos in (start-1, end):
+                    if 0 <= pos < length:
+                        contrast = sum(_distance((pixels[t, pos] if horizontal else pixels[pos, t])[:3],
+                                                 color) >= 32 for t in points)
+                        if contrast < .75*len(points):
+                            warning = f'{label}과 그림의 경계가 흐립니다.'
+    if warning:
+        return Assessment(Confidence.REVIEW, warning, grid)
+    return Assessment(Confidence.HIGH, '칸 크기가 일정하고 각 경계가 뚜렷합니다.', grid)
+
+
+def assess_grid(image):
+    """Classify automatic splits using geometry and local pixel evidence."""
     if max(image.size) > 65535:
-        return None
+        return Assessment(Confidence.HOLD, '이미지가 자동 인식 크기 제한을 초과했습니다.')
     if image.mode != 'RGBA':
         image = image.convert('RGBA')
     axes = []
@@ -175,14 +242,15 @@ def detect_measured(image):
             if bands:
                 candidates.append((lines, bands, count))
         if len(candidates) != 1:
-            return None
+            axis = '행' if horizontal else '열'
+            return Assessment(Confidence.HOLD, f'{axis} 수를 결정할 구분선이 불명확합니다.')
         axes.append(candidates[0])
     color = axes[0][1][0][2]
     xs, ys = (_content_intervals(lines, bands, color) for lines, bands, _ in axes)
     if not xs or not ys:
-        return None
+        return Assessment(Confidence.HOLD, '구분선 색이나 칸 크기가 불규칙하거나 숨은 경계가 의심됩니다.')
     if _equal_cells(xs, ys):
-        return MeasuredGrid(image.size, xs, ys)
+        return _check_segments(image, MeasuredGrid(image.size, xs, ys), color)
 
     # JPEG noise can shift an outside edge by one pixel. Only correct the
     # outside edges when the uniform model fits without moving any divider.
@@ -193,8 +261,12 @@ def detect_measured(image):
         ys = _correct_edges(ys, image.height, outer)
         grid = MeasuredGrid(image.size, xs, ys)
         if _equal_cells(xs, ys) and grid.uniform() == (outer, gap):
-            return grid
-    return None
+            return _check_segments(image, grid, color, corrected=True)
+    return Assessment(Confidence.HOLD, '경계 보정 후에도 칸 크기가 일치하지 않습니다.')
+
+
+def detect_measured(image):
+    return assess_grid(image).grid
 
 
 def _equal_cells(xs, ys):
