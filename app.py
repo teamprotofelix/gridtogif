@@ -12,7 +12,8 @@ from PIL import ImageTk
 from gif_grid import grid_layout, save_gif, single_destination
 from guides import Confidence, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
-from batch import Job, Settings, Update, apply_update, explain_failure, process, run_jobs, snapshot, targets
+from batch import (Job, Settings, Update, apply_update, explain_failure, process,
+                   recovery_jobs, run_jobs, snapshot, targets)
 from worklist import GridOverride, WorkList, folder_images
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
@@ -432,6 +433,8 @@ class App:
         self.auto_save_btn = ttk.Button(footer, text='이 파일 자동 저장', width=-1,
                                         command=self.auto_save)
         self.auto_save_btn.pack(side='right', padx=(0, 6))
+        self.auto_batch_btn = ttk.Button(footer, width=-1, command=self.auto_batch)
+        self.auto_batch_btn.pack(side='right', padx=(0, 6))
         self.count = ttk.Label(footer)
         self.count.pack(side='left')
         self.status = ttk.Label(footer, style='Muted.TLabel', width=1)
@@ -513,7 +516,7 @@ class App:
         self.tree = ttk.Treeview(side, columns=('check','file','state','size'),
                                  show='headings', selectmode='browse', height=4)
         for key, title, width in [('check','✓',36), ('file','파일명',142),
-                                  ('state','상태',72), ('size','원본 크기',94)]:
+                                  ('state','상태',94), ('size','원본 크기',94)]:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, anchor='w' if key == 'file' else 'center')
         scroll = ttk.Scrollbar(side, command=self.tree.yview)
@@ -680,6 +683,11 @@ class App:
         dialog = GridDialog(self.root, item, common, self.image)
         if dialog.restore or dialog.result is not None:
             item.override = None if dialog.restore else dialog.result
+            if item.state in ('보류', '확인 필요'):
+                item.state = '대기'
+                item.job = None
+                item.auto_note = ''
+                self.update_controls()
             self.render(item)
             self.worker.invalidate()
             self.refresh()
@@ -748,7 +756,8 @@ class App:
 
     def render(self, item):
         state = '오류' if item.preview_error and item.state == '대기' else item.state
-        icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○'}.get(state, '…')
+        icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○',
+                '확인 필요': '?', '보류': '–'}.get(state, '…')
         label = ('[개별] ' if item.override else '') + self.work.label(item)
         self.tree.item(item.id, values=('☑' if item.checked else '☐', label,
                                         f'{icon} {state}', item.size))
@@ -757,7 +766,7 @@ class App:
 
     def show_detail(self, item):
         lines = [str(item.path), item.preview_error, item.error,
-                 str(item.result) if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
+                 f'최근 저장 경로 · {item.result}' if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
         if item and item.override:
             grid = f'{item.override.rows}×{item.override.cols} · ' if item.override.rows else ''
             details = (item.override.measured.description() if item.override.measured else
@@ -797,6 +806,8 @@ class App:
                                   text='100% · 이 파일만 조정' if self.image is not None else '이 파일만 조정')
         total = len(self.work.items)
         checked = len(self.work.checked)
+        self.auto_batch_btn.configure(text=f'체크 {checked}장 자동 저장…',
+                                      state='normal' if checked and not self.busy else 'disabled')
         errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
         items = self.work.items.values()
         new = targets(items, 'new')
@@ -1004,6 +1015,19 @@ class App:
         self.play_btn.configure(text='일시정지')
         self.timer=self.root.after(self.preview_duration,self.tick)
 
+    def auto_batch(self):
+        items = self.work.checked
+        if self.busy or not items:
+            return
+        try:
+            settings = self.settings(automatic=True)
+        except ValueError as exc:
+            messagebox.showerror('GIF 설정 오류', str(exc))
+            return
+        folder = self.choose_folder(items)
+        if folder:
+            self.start_batch(snapshot(items, settings, folder, automatic=True))
+
     def auto_save(self):
         if self.busy or not self.current:
             return
@@ -1012,7 +1036,7 @@ class App:
             return
         item = self.work.items[selection[0]]
         try:
-            job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent)
+            job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent, automatic=True)
         except ValueError as exc:
             messagebox.showerror('GIF 설정 오류', str(exc))
             return
@@ -1026,7 +1050,7 @@ class App:
 
         def worker():
             try:
-                result = process(job, lambda u: events.put(('auto', u)), automatic=True)
+                result = process(job, lambda u: events.put(('auto', u)))
             except Exception as exc:
                 result = Update(job, '실패', error=f'{type(exc).__name__} {exc}')
             events.put(('auto', result))
@@ -1048,13 +1072,10 @@ class App:
         self.frame_status.configure(text='')
         if update.result:
             # Keep the manual preview and any per-file edits independent.
-            item.job, item.state, item.result = job, '완료', update.result
-            item.error = ''
+            apply_update(item, update)
             self.folder = job.folder
             self.bar.configure(maximum=1, value=1)
-            message = (f'자동 저장 완료 · {job.settings.rows}행 × {job.settings.cols}열'
-                       f' · {update.result.name}')
-            item.auto_note = message
+            message = item.auto_note
         else:
             # A skipped or failed attempt must not discard an earlier result
             # or make the item ineligible for manual export or recovery.
@@ -1154,12 +1175,13 @@ class App:
         if mode == 'retry':
             use_current = messagebox.askyesnocancel(
                 '실패만 재시도', f'실패한 {len(items)}장에 현재 화면 설정을 적용할까요?\n'
-                '예 — 현재 설정으로 다시 저장\n아니요 — 파일별 이전 설정으로 다시 저장\n취소 — 돌아가기')
+                '예 — 현재 설정으로 다시 저장\n아니요 — 파일별 이전 설정으로 다시 저장\n'
+                '자동 저장 작업은 다시 인식합니다.\n취소 — 돌아가기')
             if use_current is None:
                 return
             if use_current:
                 try:
-                    settings = self.settings()
+                    settings = self.settings(automatic=all(item.job.automatic for item in items))
                 except ValueError as exc:
                     messagebox.showerror('설정 오류', str(exc))
                     return
@@ -1176,7 +1198,7 @@ class App:
                 folder = self.choose_folder(items)
                 if not folder:
                     return
-        self.start_batch(snapshot(items, settings, folder))
+        self.start_batch(recovery_jobs(items, settings, folder))
 
     def open_results(self):
         try:
@@ -1200,6 +1222,7 @@ class App:
         self.remaining = {j.id: j for j in jobs}
         self.total = len(jobs)
         self.success = self.failed = self.unprocessed = 0
+        self.review = self.held = 0
         self.folder = jobs[0].folder
         self.bar.configure(maximum=self.total, value=0)
         self.summary.configure(text=f'처리 0/{self.total}장')
@@ -1247,20 +1270,23 @@ class App:
         if update.state == '처리 중':
             self.folder = job.folder
             self.destination.configure(text=f'{job.path.name} → {self.folder}')
-            self.frame_status.configure(text='불러오는 중')
+            self.frame_status.configure(text='자동 분석 중' if job.automatic else '불러오는 중')
             return
         self.remaining.pop(job.id)
         self.success += update.state == '완료'
         self.failed += update.state == '실패'
+        self.review += update.state == '확인 필요'
+        self.held += update.state == '보류'
         self.unprocessed += update.state == '미처리'
         self.frame_status.configure(text='')
         self.show_progress()
 
     def show_progress(self, prefix='처리'):
-        done = self.success + self.failed
+        done = self.success + self.failed + self.review + self.held
+        skipped = f'확인 필요 {self.review} · 보류 {self.held} · ' if self.review or self.held else ''
         self.bar.configure(value=done)
         self.summary.configure(text=f'{prefix} {done}/{self.total}장 · 성공 {self.success} · '
-                                    f'실패 {self.failed} · 미처리 {self.unprocessed}')
+                                    f'{skipped}실패 {self.failed} · 미처리 {self.unprocessed}')
 
     def finish_batch(self, failure):
         if self.remaining and not failure:

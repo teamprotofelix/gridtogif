@@ -112,7 +112,7 @@ class WorkspaceTests(unittest.TestCase):
             self.root.tk.call('tk', 'scaling', percent / 75)
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
-            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_save_btn, app.save_btn, app.play_btn]:
+            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn, app.auto_save_btn, app.save_btn, app.play_btn]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -738,3 +738,72 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_batch()
         self.assertTrue(item.result.exists())
         self.assertEqual(item.state, '완료')
+
+    def test_checked_auto_batch_isolates_grids_and_skips_uncertain(self):
+        from test_confidence import broken_sheet
+        from test_measured import sheet
+        from worklist import GridOverride
+        app = self.app
+        a, b = self.paths
+        sheet((2, 6), (5,), (1, 3, 4, 7))[0].save(a)
+        sheet((4,), (3, 5, 2), (0, 2, 3, 1), (36, 32))[0].save(b)
+        review, held, bad, unchecked = [self.folder / f'{i}.png' for i in range(4)]
+        broken_sheet(4).save(review)
+        broken_sheet(10).save(held)
+        bad.write_bytes(b'broken')
+        broken_sheet(0).save(unchecked)
+        app.add_files([a, review, bad, held, b, unchecked])
+        self.wait_preview()
+        first, uncertain, failed, skipped, last, excluded = app.work.items.values()
+        first.override = GridOverride(3, 1, 2, 2)
+        app.check_all(False)
+        self.assertTrue(app.auto_batch_btn.instate(['disabled']))
+        app.check_all(True)
+        app.toggle_check(key=excluded.id)
+        app.vars['rows'].set('')
+        with patch('app.filedialog.askdirectory', return_value=''):
+            app.auto_batch_btn.invoke()
+        self.assertFalse(app.busy)
+        self.assertTrue(all(item.state == '대기' for item in app.work.items.values()))
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)) as choose:
+            app.auto_batch_btn.invoke()
+            self.assertTrue(app.auto_batch_btn.instate(['disabled']))
+            app.auto_batch()
+            self.wait_batch()
+            choose.assert_called_once()
+        self.assertEqual([item.state for item in app.work.items.values()],
+                         ['완료', '확인 필요', '실패', '보류', '완료', '대기'])
+        self.assertIn('5/5', app.summary['text'])
+        self.assertIn('확인 필요 1', app.summary['text'])
+        self.assertIn('보류 1', app.summary['text'])
+        self.assertIn('읽기 실패', failed.error)
+        self.assertIn('확인 필요', uncertain.auto_note)
+        self.assertIn('보류', skipped.auto_note)
+        self.assertEqual(first.override, GridOverride(3, 1, 2, 2))
+        self.assertIsNone(excluded.job)
+        self.assertEqual(len(list(self.folder.glob('*.gif'))), 2)
+        for item, size, frames in [(first, (48, 38), 6), (last, (36, 32), 8)]:
+            with Image.open(item.result) as gif:
+                self.assertEqual((gif.size, gif.n_frames), (size, frames))
+        self.assertNotEqual(first.result, last.result)
+        broken_sheet(0).save(bad)
+        app.vars['duration'].set('400')
+        with patch('app.messagebox.askyesnocancel', return_value=True):
+            app.retry_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(app.total, 1)
+        self.assertTrue(failed.job.automatic)
+        with Image.open(failed.result) as gif:
+            self.assertEqual((gif.n_frames, gif.info['duration']), (12, 400))
+        app.vars['rows'].set('3')
+        app.tree.selection_set(uncertain.id)
+        self.root.update()
+        self.wait_preview()
+        self.assertTrue(app.save_btn.instate(['disabled']))
+        with patch('app.GridDialog') as dialog:
+            dialog.return_value.restore = False
+            dialog.return_value.result = GridOverride(0, 3, 6, 2)
+            app.adjust_btn.invoke()
+        self.assertEqual(uncertain.state, '대기')
+        self.assertTrue(app.save_btn.instate(['!disabled']))
+        self.assertEqual(skipped.state, '보류')
