@@ -2,9 +2,12 @@
 import argparse
 from collections import Counter
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageOps
 
+from batch import Job, Settings, process
 from guides import assess_collage
 
 
@@ -14,11 +17,48 @@ LAYOUTS = (
 )
 
 
-def evaluate(paths, *, coloured=False):
+def verify_export(image, boxes):
+    """Run the real automatic exporter and compare output to known source rectangles."""
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        source = folder / 'sheet.png'
+        image.save(source)
+        settings = Settings(1, 1, 0, 0, 200, 0, 0, False, False, False, True, 'white', output='both')
+        job = Job('test', source, settings, folder, automatic=True, collage=True)
+        update = process(job, lambda _: None)
+        if update.state in ('확인 필요', '보류'):
+            if list(folder.iterdir()) != [source]:
+                raise AssertionError('Unexpected files on skipped input')
+            return update.state
+        if update.state != '완료' or update.job.settings.measured.boxes != boxes:
+            raise AssertionError(update.error or 'Incorrect automatic split')
+        paths = sorted(update.result.glob('*.png'))
+        if len(paths) != len(boxes):
+            raise AssertionError('Incorrect photo count')
+        size = max(r-x for x, y, r, b in boxes), max(b-y for x, y, r, b in boxes)
+        with Image.open(update.result / 'sheet_animated.gif') as gif:
+            if gif.n_frames != len(boxes) or gif.size != size:
+                raise AssertionError('Incorrect GIF dimensions or count')
+            for i, (box, path) in enumerate(zip(boxes, paths)):
+                tile = image.crop(box)
+                with Image.open(path) as photo:
+                    if photo.size != tile.size or photo.tobytes() != tile.convert('RGBA').tobytes():
+                        raise AssertionError('Incorrect PNG crop')
+                frame = Image.new('RGB', size, 'white')
+                frame.paste(tile, ((size[0]-tile.width)//2, (size[1]-tile.height)//2))
+                gif.seek(i)
+                if gif.convert('RGB').tobytes() != frame.quantize(256).convert('RGB').tobytes():
+                    raise AssertionError('Incorrect GIF crop or order')
+        return update.state
+
+
+def evaluate(paths, *, coloured=False, automatic=False):
     counts = Counter()
     for path in paths:
         with Image.open(path) as source:
             photo = source.convert('RGB')
+        if automatic:
+            counts['original', verify_export(photo, ())] += 1
         for boxes in LAYOUTS:
             backgrounds = ('#6953a7', '#6b8097') if coloured else ('white', 'black')
             for background in backgrounds:
@@ -29,6 +69,9 @@ def evaluate(paths, *, coloured=False):
                     sheet.save(buffer, 'JPEG', quality=95)
                     with Image.open(buffer) as jpeg:
                         for label, image in [('lossless', sheet), ('JPEG', jpeg)]:
+                            if automatic:
+                                counts[label, verify_export(image, boxes)] += 1
+                                continue
                             grid = assess_collage(image).grid
                             outcome = 'hold' if grid is None else 'exact' if grid.boxes == boxes else 'different'
                             counts[label, outcome] += 1
@@ -39,5 +82,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('photos', nargs='+')
     parser.add_argument('--coloured', action='store_true', help='Use purple and blue-grey borders')
+    parser.add_argument('--automatic', action='store_true', help='Verify GIF and PNG automatic output')
     args = parser.parse_args()
-    print(evaluate(args.photos, coloured=args.coloured))
+    print(evaluate(args.photos, coloured=args.coloured, automatic=args.automatic))

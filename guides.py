@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from gif_grid import Collage, MeasuredGrid
 
@@ -399,3 +399,63 @@ def assess_collage(image):
     boxes = candidates.pop()
     return Assessment(Confidence.REVIEW, f'사진 {len(boxes)}장의 경계와 제외 영역을 확인하세요.',
                       Collage(image.size, boxes))
+
+
+def assess_auto_collage(image):
+    """Only promote proposals with strong evidence on both axes to unattended export."""
+    proposal = assess_collage(image)
+    if not proposal.grid:
+        return proposal
+    collage = proposal.grid
+    boxes = collage.boxes
+
+    def review(reason):
+        return Assessment(Confidence.REVIEW, reason, collage)
+
+    cuts_across_both_axes = all(max(box[i] for box in boxes) >= min(box[i+2] for box in boxes)
+                                for i in (0, 1))
+    if len(boxes) < 3 or not cuts_across_both_axes:
+        return review('한 방향으로만 나뉜 사진은 경계를 직접 확인하세요.')
+    area = sum((r-x)*(b-y) for x, y, r, b in boxes)
+    if area < image.width*image.height*.65:
+        return review('제외되는 면적이 커서 사진 누락 여부를 확인해야 합니다.')
+
+    if image.mode != 'RGBA':
+        image = image.convert('RGBA')
+    # Every excluded pixel must be consistent with the same background.
+    # Do not assume a border at the top left (a photograph can start there).
+    excluded = Image.new('L', image.size, 255)
+    draw = ImageDraw.Draw(excluded)
+    for x, y, r, b in boxes:
+        draw.rectangle((x, y, r-1, b-1), fill=0)
+    stats = ImageStat.Stat(image, excluded)
+    if stats.extrema[3][1] <= 8:
+        content = image.getchannel('A').point(lambda v: 255 if v >= 192 else 0)
+    else:
+        if stats.extrema[3][0] < 248:
+            return review('제외 영역에 투명도 차이가 있습니다.')
+        luma = image.convert('L')
+        low, high = ImageStat.Stat(luma, excluded).extrema[0]
+        if high-low > 28:
+            return review('여백의 밝기가 일정하지 않습니다.')
+        level = (low+high)//2
+        content = luma.point(lambda v: 255 if abs(v-level) >= 30 else 0)
+        # Keep photo colours with similar luminance to the divider (e.g.
+        # saturated blue on black). Allow JPEG colour bleed in the gutter.
+        for band, value, (low, high) in zip('RGB', stats.median, stats.extrema):
+            if max(value-low, high-value) > 72:
+                return review('여백의 색상이 일정하지 않습니다.')
+            contrast = image.getchannel(band).point(lambda v: 255 if abs(v-value) > 72 else 0)
+            content = ImageChops.lighter(content, contrast)
+
+    # Reject weak edges and nearly complete dividers left inside a proposed
+    # rectangle (e.g. a broken separator that joined two photos).
+    for x, y, r, b in boxes:
+        with content.crop((x, y, r, b)) as tile:
+            for size in ((1, tile.height), (tile.width, 1)):
+                profile = tile.resize(size, Image.Resampling.BOX).tobytes()
+                if min(profile[0], profile[-1]) < 153:
+                    return review('사진 가장자리와 여백의 대비가 부족합니다.')
+                if min(profile) < 26:
+                    return review('영역 안에 추가 구분선이 의심됩니다.')
+    return Assessment(Confidence.HIGH, '여백과 각 사진의 경계가 뚜렷합니다.', collage)
