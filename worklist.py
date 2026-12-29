@@ -42,6 +42,7 @@ class Item:
     result: Path | None = None
     error: str = ''
     preview_error: str = ''
+    auto_note: str = ''
     size: str = '—'
     override: GridOverride | None = None
 
