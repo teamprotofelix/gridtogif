@@ -1,6 +1,7 @@
 """Batch conversion without Tk dependencies."""
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image
 
@@ -25,14 +26,26 @@ class Settings:
     infinite: bool
     background: str
     measured: MeasuredGrid | None = None
+    output: str = 'gif'
+    photo_format: str = 'PNG'
+    quality: int = 95
+
+    def __post_init__(self):
+        if self.output not in ('gif', 'photos', 'both') or self.photo_format not in ('PNG', 'JPG'):
+            raise ValueError('저장 방식과 사진 형식을 확인하세요.')
+        if type(self.quality) is not int or not 1 <= self.quality <= 100:
+            raise ValueError('JPG 품질은 1~100 사이여야 합니다.')
 
     def plan(self, image):
         if self.measured:
             layout = self.measured.layout(image.size, self.rows, self.cols)
         else:
             layout = grid_layout(*image.size, self.rows, self.cols, self.outer, self.gutter)
-        order = frame_order(layout, self.column_first, self.reverse, self.limit, self.pingpong)
-        validate_output(layout, order, self.duration, self.max_side)
+        include_gif = self.output != 'photos'
+        order = frame_order(layout, self.column_first, self.reverse, self.limit,
+                            include_gif and self.pingpong)
+        if include_gif:
+            validate_output(layout, order, self.duration, self.max_side)
         return layout, order
 
 
@@ -89,7 +102,7 @@ def snapshot(items, settings=None, folder=None, *, automatic=False):
 
 
 def recovery_jobs(items, settings=None, folder=None):
-    """Retain each job's mode, even when retrying with current GIF options."""
+    """Retain each job's mode, even when retrying with current output options."""
     jobs = []
     for item in items:
         job = item.job
@@ -129,6 +142,72 @@ def explain_failure(stage, exc):
     return f'{hint}\n{type(exc).__name__} {exc}'.rstrip()
 
 
+def _publish_folder(staged, parent, stem):
+    """Reserve a new folder and roll back only files published by this job."""
+    number = 1
+    while True:
+        suffix = '' if number == 1 else f'_{number}'
+        folder = parent / f'{stem}_photos{suffix}'
+        try:
+            folder.mkdir()
+            break
+        except FileExistsError:
+            number += 1
+    published = []
+    try:
+        for path in sorted(staged.iterdir()):
+            target = folder / path.name
+            publish_new(path, target)
+            published.append(target)
+    except BaseException:
+        for target in published:
+            target.unlink(missing_ok=True)
+        folder.rmdir()
+        raise
+    return folder
+
+
+def _save_photo(image, box, target, settings):
+    with image.crop(box) as tile:
+        # The source EXIF and embedded thumbnail belong to the entire sheet.
+        tile.info.clear()
+        if settings.photo_format == 'PNG':
+            tile.save(target, format='PNG')
+        else:
+            with Image.new('RGB', tile.size, settings.background) as rgb:
+                rgb.paste(tile, mask=tile.getchannel('A'))
+                rgb.save(target, format='JPEG', quality=settings.quality, subsampling=0)
+
+
+def _export(job, image, layout, order, notify):
+    settings = job.settings
+    stem = job.path.stem
+    photos = list(dict.fromkeys(order)) if settings.output != 'gif' else []
+    total = len(photos) + (len(order) if settings.output != 'photos' else 0)
+
+    def progress(n):
+        notify(Update(job, '처리 중', n, total))
+
+    def encode(target):
+        write_gif(image, layout, order, target, settings.duration, settings.max_side,
+                  settings.infinite, settings.background, lambda n, _: progress(len(photos)+n))
+
+    if settings.output == 'gif':
+        with staged_output(job.folder) as temp:
+            encode(temp)
+            return publish_batch(temp, job.folder, stem)
+
+    with TemporaryDirectory(dir=job.folder, prefix='.gridgif-') as temp:
+        staged = Path(temp)
+        for n, index in enumerate(photos, 1):
+            path = staged / f'{stem}_{n:03d}.{settings.photo_format.lower()}'
+            _save_photo(image, layout.boxes[index], path, settings)
+            progress(n)
+        if settings.output == 'both':
+            encode(staged / f'{stem}_animated.gif')
+        return _publish_folder(staged, job.folder, stem)
+
+
 def process(job, notify):
     settings = job.settings
     stage = 'read'
@@ -150,11 +229,7 @@ def process(job, notify):
                 job = replace(job, settings=settings)
             layout, order = settings.plan(image)
             stage = 'write'
-            with staged_output(job.folder) as temp:
-                write_gif(image, layout, order, temp, settings.duration,
-                          settings.max_side, settings.infinite, settings.background,
-                          lambda n, total: notify(Update(job, '처리 중', n, total)))
-                target = publish_batch(temp, job.folder, job.path.stem)
+            target = _export(job, image, layout, order, notify)
     except (OSError, ValueError, MemoryError, Image.DecompressionBombError, SyntaxError) as exc:
         return Update(job, '실패', error=explain_failure(stage, exc), cause=str(exc))
     return Update(job, '완료', result=target)

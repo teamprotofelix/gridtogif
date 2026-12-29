@@ -89,7 +89,7 @@ def verify_frames(source, path, boxes):
         raise AssertionError(f'{path.name}: missing frames')
 
 
-def verify(dataset, directory):
+def verify(dataset, directory, *, include_photos=False):
     work = WorkList()
     expected = {}
     for index, (image, boxes) in enumerate(dataset):
@@ -98,7 +98,8 @@ def verify(dataset, directory):
         image.save(path)
         expected[path.resolve()] = boxes
     work.add(expected)
-    settings = Settings(3, 3, 0, 0, 200, 0, 0, False, False, False, True, 'white')
+    settings = Settings(3, 3, 0, 0, 200, 0, 0, False, False, False, True, 'white',
+                        output='both' if include_photos else 'gif')
     jobs = snapshot(work.checked, settings, directory, automatic=True)
     counts = Counter()
 
@@ -112,12 +113,23 @@ def verify(dataset, directory):
             with Image.open(job.path) as source:
                 if not boxes or job.settings.plan(source)[0].boxes != boxes:
                     raise AssertionError(f'{job.path.name}: incorrect grid')
-                verify_frames(source, update.result, boxes)
+                gif = update.result
+                if include_photos:
+                    gif = update.result / f'{job.path.stem}_animated.gif'
+                    if len(list(update.result.iterdir())) != len(boxes)+1:
+                        raise AssertionError(f'{job.path.name}: unexpected photo count')
+                    for n, box in enumerate(boxes, 1):
+                        with Image.open(update.result / f'{job.path.stem}_{n:03d}.png') as tile:
+                            target = source.crop(box).convert('RGBA')
+                            if tile.size != target.size or tile.tobytes() != target.tobytes():
+                                raise AssertionError(f'{job.path.name}: incorrect PNG {n}')
+                verify_frames(source, gif, boxes)
         elif update.state not in ('보류', '확인 필요') or (not boxes and update.state != '보류'):
             raise AssertionError(f'{job.path.name}: {update.state} {update.error}')
 
     run_jobs(jobs, check, Event())
-    if expected or len(list(directory.glob('*.gif'))) != counts['완료'] or list(directory.glob('*.tmp')):
+    outputs = list(directory.glob('*_photos*' if include_photos else '*.gif'))
+    if expected or len(outputs) != counts['완료'] or list(directory.glob('.gridgif-*')):
         raise AssertionError('Missing jobs or unexpected output files')
     return counts
 
@@ -126,9 +138,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('paths', nargs='*', help='Optional local photo files')
     parser.add_argument('--stress', action='store_true', help='Run 29 additional cases per image instead')
+    parser.add_argument('--photos', action='store_true', help='Also export and verify every PNG crop')
     args = parser.parse_args()
     if args.stress and not args.paths:
         parser.error('--stress requires at least one local image')
     dataset = stress_cases(args.paths) if args.stress else cases(args.paths)
     with TemporaryDirectory() as folder:
-        print(verify(dataset, Path(folder)))
+        print(verify(dataset, Path(folder), include_photos=args.photos))
