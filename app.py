@@ -5,7 +5,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageDraw, ImageTk
-from gif_grid import load_image, output_size, make_frame, save_gif
+from gif_grid import load_image, output_size, make_frame, save_gif, single_destination
 from batch import Settings, convert
 
 BG = '#141a24'
@@ -330,10 +330,19 @@ class App:
             return
         ms, size = settings.duration, settings.max_side
         loop, bg = settings.infinite, settings.background
-        dest=filedialog.asksaveasfilename(initialdir=self.path.parent,initialfile=self.path.stem+'_animated.gif',defaultextension='.gif',filetypes=[('GIF','*.gif')])
-        if not dest: return
-        if Path(dest).suffix.lower()!='.gif': dest += '.gif'
-        if Path(dest).resolve()==self.path.resolve(): messagebox.showerror('저장 오류','원본과 다른 파일을 선택하세요.'); return
+        selected = filedialog.asksaveasfilename(
+            initialdir=self.path.parent, initialfile=self.path.stem+'_animated.gif',
+            defaultextension='.gif', filetypes=[('GIF', '*.gif')], confirmoverwrite=False)
+        if not selected:
+            return
+        try:
+            dest = single_destination(self.path, selected)
+            overwrite = dest.exists()
+        except (OSError, ValueError, RuntimeError) as exc:
+            messagebox.showerror('저장 오류', str(exc))
+            return
+        if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{dest}\n기존 파일을 교체할까요?'):
+            return
         self.picker.configure(state='disabled')
         self.remove_btn.configure(state='disabled')
         self.busy=True; self.save_btn.configure(state='disabled'); self.open_btn.configure(state='disabled')
@@ -341,7 +350,9 @@ class App:
         image=self.image
         def worker():
             try:
-                result=save_gif(image,layout,order,dest,ms,size,loop,bg,lambda n,t:self.events.put(('progress',n,t)))
+                result = save_gif(image, layout, order, dest, ms, size, loop, bg,
+                                  lambda n, t: self.events.put(('progress', n, t)),
+                                  overwrite=overwrite)
                 self.events.put(('done',dest,result))
             except Exception as e: self.events.put(('error',str(e)))
         threading.Thread(target=worker,daemon=True).start()

@@ -1,9 +1,10 @@
 """Grid geometry and GIF encoding, independent of the GUI."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import os
 import tempfile
-from PIL import Image, ImageOps
+from PIL import GifImagePlugin, Image, ImageOps
 
 
 @dataclass(frozen=True)
@@ -71,33 +72,87 @@ def make_frame(image, box, size, background='white'):
     return bg.convert('RGB')
 
 
-def save_gif(image, layout, order, path, duration=200, max_side=0,
-             infinite=True, background='white', progress=None):
+def validate_output(layout, order, duration, max_side):
     if not order or any(not 0 <= i < len(layout.boxes) for i in order):
         raise ValueError('유효한 프레임이 없습니다.')
     if not 20 <= duration <= 10000 or duration % 10:
         raise ValueError('프레임 시간은 20~10000ms, 10ms 단위여야 합니다.')
     size = output_size(layout.size, max_side)
-    if size[0] * size[1] * len(order) > 160_000_000:
+    if max(size) > 65535 or size[0] * size[1] * len(order) > 160_000_000:
         raise ValueError('프레임이 너무 큽니다. 최대 출력 크기를 줄여 주세요.')
-    frames = []
-    for n, i in enumerate(order):
-        # Use a full 256-color palette for each frame; GIF supports at most 256.
-        frames.append(make_frame(image, layout.boxes[i], size, background).quantize(
-            colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG))
-        if progress:
-            progress(n+1, len(order))
-    target = Path(path)
-    fd, temp = tempfile.mkstemp(prefix='.gridgif-', suffix='.gif', dir=target.parent)
-    os.close(fd)
+    return size
+
+
+def single_destination(source, selected):
+    target = Path(selected)
+    if target.suffix.lower() != '.gif':
+        target = Path(str(target) + '.gif')
+    if target.resolve() == source.resolve() or (target.exists() and target.samefile(source)):
+        raise ValueError('원본과 다른 파일을 선택하세요.')
+    return target
+
+
+@contextmanager
+def staged_output(folder):
+    with tempfile.NamedTemporaryFile(dir=folder, prefix='.gridgif-', suffix='.tmp',
+                                     delete=False) as stream:
+        temp = Path(stream.name)
     try:
-        options = dict(format='GIF', save_all=True, append_images=frames[1:],
-                       duration=duration, disposal=2, optimize=False)
-        if infinite:
-            options['loop'] = 0
-        frames[0].save(temp, **options)
-        os.replace(temp, target)
+        yield temp
     finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+        temp.unlink(missing_ok=True)
+
+
+def publish_new(temp, target):
+    # POSIX rename replaces existing files. A hard link fails atomically on collision.
+    if os.name == 'nt':
+        os.rename(temp, target)
+    else:
+        os.link(temp, target)
+
+
+def _frames(image, layout, order, size, background, duration, progress):
+    previous = None
+    elapsed = 0
+    for n, i in enumerate(order, 1):
+        frame = make_frame(image, layout.boxes[i], size, background).quantize(
+            colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
+        # GIF stores a 16-bit delay in hundredths of a second.
+        if previous is not None and (elapsed + duration > 655350 or frame != previous):
+            yield previous, elapsed
+            elapsed = 0
+        previous = frame
+        elapsed += duration
+        if progress:
+            progress(n, len(order))
+    yield previous, elapsed
+
+
+def write_gif(image, layout, order, temp, duration, max_side, infinite, background, progress):
+    size = validate_output(layout, order, duration, max_side)
+    frames = _frames(image, layout, order, size, background, duration, progress)
+    # Write individual full frames so Pillow cannot recombine split delays.
+    with temp.open('wb') as stream:
+        for index, (frame, delay) in enumerate(frames):
+            if index == 0:
+                info = {'duration': delay}
+                if infinite:
+                    info['loop'] = 0
+                header, _ = GifImagePlugin.getheader(frame, info=info)
+                stream.writelines(header)
+            stream.writelines(GifImagePlugin.getdata(
+                frame, duration=delay, disposal=2, include_color_table=index > 0))
+        stream.write(b';')
+    return size
+
+
+def save_gif(image, layout, order, path, duration=200, max_side=0,
+             infinite=True, background='white', progress=None, *, overwrite=True):
+    target = Path(path)
+    with staged_output(target.parent) as temp:
+        size = write_gif(image, layout, order, temp, duration, max_side, infinite, background, progress)
+        if overwrite:
+            os.replace(temp, target)
+        else:
+            publish_new(temp, target)
     return size
