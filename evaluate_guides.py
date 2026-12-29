@@ -5,7 +5,7 @@ from random import Random
 
 from PIL import Image, ImageDraw, ImageOps
 
-from guides import suggest
+from guides import detect_grid, suggest
 
 
 def synthetic():
@@ -64,16 +64,18 @@ def photos(paths, *, gapless=False):
                     yield compressed.convert('RGB'), rows, cols, (outer, gap)
 
 
-def evaluate(cases):
+def evaluate(cases, *, auto=False):
     total = offers = hits = negatives = false_positives = 0
     for image, rows, cols, expected in cases:
         total += 1
-        guess = suggest(image.convert('RGBA'), rows, cols)
+        guess = detect_grid(image) if auto else suggest(image.convert('RGBA'), rows, cols)
         negatives += expected is None
         if guess is not None:
             offers += 1
             if expected is None:
                 false_positives += 1
+            elif auto:
+                hits += guess == (rows, cols, *expected)
             elif max(abs(a-b) for a, b in zip(guess, expected)) <= 1:
                 hits += 1
     return total, offers, hits, negatives, false_positives
@@ -82,9 +84,11 @@ def evaluate(cases):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('paths', nargs='*')
-    paths = parser.parse_args().paths
+    parser.add_argument('--auto', action='store_true', help='Infer dimensions and require exact matches')
+    args = parser.parse_args()
+    paths = args.paths
     print('set, total, recommended, correct, no_grid, false_positive')
-    print('synthetic', *evaluate(synthetic()))
+    print('synthetic', *evaluate(synthetic(), auto=args.auto))
     if paths:
-        print('photos', *evaluate(photos(paths)))
-        print('gapless', *evaluate(photos(paths, gapless=True)))
+        print('photos', *evaluate(photos(paths), auto=args.auto))
+        print('gapless', *evaluate(photos(paths, gapless=True), auto=args.auto))

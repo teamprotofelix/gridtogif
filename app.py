@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import grid_layout, save_gif, single_destination
-from guides import boundary_points, suggest, viewport
+from guides import boundary_points, detect_grid, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import Settings, Update, apply_update, explain_failure, run_jobs, snapshot, targets
 from worklist import GridOverride, WorkList, folder_images
@@ -38,8 +38,18 @@ class GridDialog(simpledialog.Dialog):
         self.configure(bg=BG)
         master.configure(bg=BG)
         active = self.item.effective(self.common)
-        title = f'{active.rows}×{active.cols}  ·  {self.item.path.name}'
+        self.dimensions = (active.rows, active.cols) if self.item.override and self.item.override.rows else None
+        title = self.item.path.name
         ttk.Label(master, text=title, wraplength=620, foreground=ACCENT).pack(anchor='w', pady=5)
+        grid = ttk.Frame(master)
+        grid.pack(fill='x', pady=3)
+        self.grid_label = ttk.Label(grid)
+        self.grid_label.pack(side='left')
+        self.show_dimensions()
+        if self.image is not None:
+            self.auto_btn = ttk.Button(grid, text='행·열 자동 인식', width=-1,
+                                       command=lambda: self.analyze(auto=True))
+            self.auto_btn.pack(side='right')
         controls = ttk.Frame(master)
         controls.pack(fill='x')
         self.inputs = []
@@ -53,7 +63,7 @@ class GridDialog(simpledialog.Dialog):
             self.values.append(var)
         if self.image is not None:
             self.build_view(master, controls)
-        text = f'공통값  외곽 {self.common.outer}px · 간격 {self.common.gutter}px'
+        text = f'공통값  {self.common.rows}행 × {self.common.cols}열 · 외곽 {self.common.outer}px · 간격 {self.common.gutter}px'
         ttk.Label(master, text=text, style='Muted.TLabel').pack(anchor='w', pady=4)
         return self.inputs[0]
 
@@ -85,11 +95,17 @@ class GridDialog(simpledialog.Dialog):
         for var in self.values:
             var.trace_add('write', self.redraw)
 
+    def show_dimensions(self):
+        rows, cols = self.dimensions or (self.common.rows, self.common.cols)
+        scope = '개별' if self.dimensions else '공통'
+        self.grid_label.configure(text=f'{scope} 배열 · {rows}행 × {cols}열 · {rows*cols}칸')
+
     def draft(self):
-        values = GridOverride(*(int(var.get()) for var in self.values))
+        values = GridOverride(*(int(var.get()) for var in self.values), *(self.dimensions or ()))
         layout = None
         if self.image is not None:
-            layout = grid_layout(*self.image.size, self.common.rows, self.common.cols,
+            rows, cols = self.dimensions or (self.common.rows, self.common.cols)
+            layout = grid_layout(*self.image.size, rows, cols,
                                  values.outer, values.gutter)
         return values, layout
 
@@ -141,18 +157,21 @@ class GridDialog(simpledialog.Dialog):
             px, py = left+cx-x, top+cy-y
             cv.create_oval(px-8, py-8, px+8, py+8, outline='#ffd15f', width=2)
 
-    def analyze(self):
+    def analyze(self, auto=False):
         if self.analysis_job is not None:
             return
+        self.auto_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
         self.note.configure(text='격자선 확인 중…')
         before = tuple(var.get() for var in self.values)
         results = queue.SimpleQueue()
-        image, rows, cols = self.image, self.common.rows, self.common.cols
+        image = self.image
+        rows, cols = self.dimensions or (self.common.rows, self.common.cols)
 
         def worker():
             try:
-                results.put((suggest(image, rows, cols), None))
+                candidate = detect_grid(image) if auto else suggest(image, rows, cols)
+                results.put((candidate, None))
             except Exception as exc:
                 results.put((None, str(exc) or type(exc).__name__))
 
@@ -163,6 +182,7 @@ class GridDialog(simpledialog.Dialog):
                 self.analysis_job = self.after(30, receive)
                 return
             self.analysis_job = None
+            self.auto_btn.configure(state='normal')
             self.suggest_btn.configure(state='normal')
             if error:
                 self.note.configure(text=f'분석 실패 · {error}')
@@ -171,7 +191,12 @@ class GridDialog(simpledialog.Dialog):
             elif before != tuple(var.get() for var in self.values):
                 self.note.configure(text='입력값이 바뀌어 추천을 취소했습니다.')
             else:
-                outer, gap = candidate
+                if auto:
+                    self.dimensions = candidate[:2]
+                    self.show_dimensions()
+                    self.point = 0
+                    self.origin = None
+                outer, gap = candidate[-2:]
                 self.values[0].set(str(outer))
                 self.values[1].set(str(gap))
                 self.note.configure(text=f'추천 외곽 {outer}px · 간격 {gap}px — 확인 후 이 파일에 적용하세요.')
@@ -201,7 +226,11 @@ class GridDialog(simpledialog.Dialog):
 
     def validate(self):
         try:
-            self.result, _ = self.draft()
+            values, _ = self.draft()
+            if self.dimensions and self.common.limit > values.rows * values.cols:
+                messagebox.showerror('프레임 수 오류', '공통 프레임 수를 줄이거나 0으로 설정하세요.', parent=self)
+                return False
+            self.result = values
         except ValueError:
             messagebox.showerror('보정 오류', '행·열에 맞게 외곽과 간격을 0~2000px로 입력하세요.', parent=self)
             return False
@@ -643,7 +672,8 @@ class App:
         lines = [str(item.path), item.preview_error, item.error,
                  str(item.result) if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
         if item and item.override:
-            lines.insert(0, f'[개별] 외곽 {item.override.outer}px · 간격 {item.override.gutter}px')
+            grid = f'{item.override.rows}×{item.override.cols} · ' if item.override.rows else ''
+            lines.insert(0, f'[개별] {grid}외곽 {item.override.outer}px · 간격 {item.override.gutter}px')
         self.detail.configure(state='normal')
         self.detail.delete('1.0', 'end')
         self.detail.insert('1.0', '\n'.join(filter(None, lines)))

@@ -50,3 +50,28 @@ class GuideTests(unittest.TestCase):
         self.assertIsNone(suggest(image, 4, 4))
         self.assertIsNone(suggest(image, 1, 3))
         self.assertEqual(suggest(image, 3, 3), (0, 3))
+
+    def test_auto_grid_without_supplied_dimensions(self):
+        from evaluate_guides import synthetic
+        from guides import detect_grid
+        for image, rows, cols, expected in synthetic():
+            with self.subTest(rows=rows, cols=cols, expected=expected):
+                self.assertEqual(detect_grid(image), (rows, cols, *expected) if expected else None)
+
+    def test_auto_bounds_and_hidden_dividers(self):
+        from guides import detect_grid, suggest
+        for count in (1, 2, 12, 13):
+            image = Image.new('RGB', (86, count*22-2), 'white')
+            for r in range(count):
+                for c in range(4):
+                    image.paste('gray', (22*c, 22*r, 22*c+20, 22*r+20))
+            self.assertEqual(detect_grid(image), (count, 4, 0, 2) if count in (2, 12) else None)
+        # Two textured bands fail the strict color test, leaving a plausible 2x2.
+        image = Image.new('RGB', (86, 86), 'gray')
+        image.paste('white', (42, 0, 44, 86))
+        image.paste('white', (0, 42, 86, 44))
+        for y in (20, 64):
+            image.paste('white', (0, y, 86, y+2))
+            image.paste('#dddddd', (0, y, 25, y+2))
+        self.assertEqual(suggest(image, 2, 2), (0, 2))
+        self.assertIsNone(detect_grid(image))
