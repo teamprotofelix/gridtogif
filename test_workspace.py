@@ -112,7 +112,7 @@ class WorkspaceTests(unittest.TestCase):
             self.root.tk.call('tk', 'scaling', percent / 75)
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
-            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.save_btn, app.play_btn]:
+            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_save_btn, app.save_btn, app.play_btn]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -647,3 +647,94 @@ class WorkspaceTests(unittest.TestCase):
 
         self.assertEqual(inspect(first, Confidence.REVIEW), GridOverride(0, 2, 6, 2))
         self.assertIsNone(inspect(second, Confidence.HOLD))
+
+    def test_auto_save_only_highlighted_file_and_no_overwrite(self):
+        from test_measured import sheet
+        from worklist import GridOverride
+        app = self.app
+        self.assertTrue(app.auto_save_btn.instate(['disabled']))
+        image, boxes = sheet((2, 6), (5,), (1, 3, 4, 7))
+        for path in self.paths:
+            image.save(path)
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        first.override = GridOverride(2, 1, 2, 2)
+        first.checked = False
+        original = first.path.read_bytes()
+        existing = first.path.with_name('같은 이름_animated.gif')
+        existing.write_bytes(b'keep')
+        app.vars['rows'].set('')
+        app.vars['duration'].set('130')
+        app.vars['limit'].set('4')
+        app.reverse.set(True)
+        with patch('app.filedialog.asksaveasfilename') as choose_file,                 patch('app.filedialog.askdirectory') as choose_dir:
+            app.auto_save_btn.invoke()
+            self.assertTrue(app.busy)
+            self.assertTrue(app.auto_save_btn.instate(['disabled']))
+            app.auto_save()
+            app.tree.selection_set(second.id)
+            app.vars['duration'].set('400')
+            self.wait_batch()
+            choose_file.assert_not_called()
+            choose_dir.assert_not_called()
+        self.assertEqual(first.result, existing.with_name('같은 이름_animated_2.gif'))
+        self.assertEqual(first.path.read_bytes(), original)
+        self.assertEqual(existing.read_bytes(), b'keep')
+        self.assertEqual(first.override, GridOverride(2, 1, 2, 2))
+        self.assertEqual(app.folder, first.path.parent)
+        self.assertFalse(first.checked)
+        self.assertIsNone(second.result)
+        self.assertEqual(len(list(self.folder.rglob('*.gif'))), 2)
+        self.assertEqual(first.job.settings.plan(image)[0].boxes, boxes)
+        with Image.open(first.result) as gif:
+            self.assertEqual((gif.size, gif.n_frames), ((48, 38), 4))
+            for i in range(4):
+                gif.seek(i)
+                self.assertEqual(gif.info['duration'], 130)
+                self.assertEqual(gif.convert('RGB').getpixel((0, 0)), (70-i, 93, 150))
+
+    def test_auto_save_holds_and_preserves_recovery(self):
+        from batch import snapshot
+        from test_confidence import broken_sheet
+        app = self.app
+        app.add_files(self.paths)
+        self.wait_preview()
+        item, other = app.work.items.values()
+        item.job, = snapshot([item], app.settings(), self.folder)
+        item.state = '미처리'
+        previous = item.job
+        for length, state in [(4, '확인 필요'), (10, '보류')]:
+            broken_sheet(length).save(item.path)
+            app.auto_save_btn.invoke()
+            self.wait_batch()
+            self.assertIn(state, app.summary['text'])
+            self.assertIn(state, item.auto_note)
+            self.assertEqual(item.state, '미처리')
+            self.assertIs(item.job, previous)
+            self.assertTrue(app.resume_btn.instate(['!disabled']))
+        self.assertFalse(list(self.folder.rglob('*.gif')))
+        self.assertFalse(list(self.folder.rglob('*.tmp')))
+
+    def test_auto_failure_unlocks_and_allows_retry(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        broken_sheet(0).save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        item = app.work.items[app.current]
+        app.vars['limit'].set('13')
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        self.assertIn('프레임 수', item.auto_note)
+        app.vars['limit'].set('0')
+        with patch('batch.write_gif', side_effect=PermissionError('denied')):
+            app.auto_save_btn.invoke()
+            self.wait_batch()
+        self.assertIn('쓰기 실패', item.auto_note)
+        self.assertFalse(list(self.folder.rglob('*.gif')))
+        self.assertFalse(list(self.folder.rglob('*.tmp')))
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        self.assertTrue(item.result.exists())
+        self.assertEqual(item.state, '완료')

@@ -1,8 +1,10 @@
 """Batch conversion without Tk dependencies."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PIL import Image
+
+from guides import Confidence, assess_grid
 
 from gif_grid import (MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
                       staged_output, validate_output, write_gif)
@@ -103,12 +105,25 @@ def explain_failure(stage, exc):
     return f'{hint}\n{type(exc).__name__} {exc}'.rstrip()
 
 
-def process(job, notify):
+def process(job, notify, *, automatic=False):
     settings = job.settings
     stage = 'read'
     try:
         with load_image(job.path) as image:
             stage = 'grid'
+            if automatic:
+                # Analyze and encode the same decoded pixels, even if the file
+                # is replaced while this job is running.
+                assessment = assess_grid(image)
+                if assessment.confidence is not Confidence.HIGH or assessment.grid is None:
+                    return Update(job, assessment.confidence.value, cause=assessment.reason)
+                grid = assessment.grid
+                rows, cols = grid.dimensions
+                if settings.limit > rows*cols:
+                    return Update(job, '확인 필요',
+                                  cause=f'{rows}행 × {cols}열입니다. 프레임 수를 {rows*cols} 이하로 줄이세요.')
+                settings = replace(settings, rows=rows, cols=cols, outer=0, gutter=0, measured=grid)
+                job = replace(job, settings=settings)
             layout, order = settings.plan(image)
             stage = 'write'
             with staged_output(job.folder) as temp:
