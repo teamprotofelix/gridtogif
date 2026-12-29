@@ -24,7 +24,7 @@ class WorkspaceTests(unittest.TestCase):
             Image.new('RGB', (30, 30), color).save(path)
             self.paths.append(path)
         self.root = tk.Tk()
-        self.app = App(self.root)
+        self.app = App(self.root, self.folder / 'presets.json')
         self.addCleanup(self.shutdown)
         self.root.update()
 
@@ -112,7 +112,7 @@ class WorkspaceTests(unittest.TestCase):
             self.root.tk.call('tk', 'scaling', percent / 75)
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
-            for button in [*app.actions, app.options_btn, app.save_btn, app.play_btn]:
+            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.save_btn, app.play_btn]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -309,3 +309,111 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('비정상 종료', app.summary['text'])
         self.assertFalse(app.retry_btn.instate(['disabled']))
         self.assertFalse(app.resume_btn.instate(['disabled']))
+
+    def restart(self):
+        from app import App, tk
+        path = self.app.config_path
+        self.app.close()
+        self.root = tk.Tk()
+        self.app = App(self.root, path)
+        self.root.update()
+        return self.app
+
+    def test_preset_menu_after_restart(self):
+        from worklist import GridOverride
+        app = self.app
+        app.add_files(self.paths)
+        app.work.items[app.current].override = GridOverride(7, 8)
+        app.preset(2, 3)
+        app.vars['outer'].set('2')
+        app.vars['gutter'].set('3')
+        app.vars['direction'].set('세로 우선')
+        app.vars['background'].set('검정색')
+        app.vars['loop'].set('한 번만')
+        app.trim.set(False)
+        app.reverse.set(True)
+        app.pingpong.set(True)
+        expected = app.settings()
+        with patch('app.simpledialog.askstring', return_value='테스트'):
+            app.preset_menu.invoke(0)
+        self.assertNotIn(self.paths[0].name, app.config_path.read_text(encoding='utf-8'))
+        app = self.restart()
+        self.assertFalse(app.work.items)
+        self.assertEqual(app.preset_menu.entrycget(2, 'label'), '테스트')
+        app.preset_menu.invoke(2)
+        self.assertEqual(app.settings(), expected)
+        self.assertEqual(app.vars['gutter'].get(), '3')
+        self.assertFalse(app.trim.get())
+
+    def test_corrupt_preset_startup_and_failed_save(self):
+        path = self.app.config_path
+        path.write_bytes(b'{')
+        app = self.restart()
+        self.assertFalse(app.presets)
+        self.assertEqual(app.settings().rows, 3)
+        with patch('app.simpledialog.askstring', return_value='새 설정'), \
+             patch('app.messagebox.showerror') as error:
+            app.save_current()
+            error.assert_called_once()
+        self.assertEqual(path.read_bytes(), b'{')
+        self.assertFalse(app.presets)
+
+    def test_file_adjustment_preview_export_and_restore(self):
+        from worklist import GridOverride
+        app = self.app
+        app.add_files(self.paths)
+        first, second = app.work.items.values()
+        self.wait_preview()
+        with patch('app.GridDialog') as dialog:
+            dialog.return_value.restore = False
+            dialog.return_value.result = GridOverride(1, 2)
+            app.adjust_btn.invoke()
+        app.vars['outer'].set('3')
+        app.refresh()
+        deadline = time.monotonic() + 5
+        while app.layout.size != (8, 8) and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.01)
+        self.assertEqual(app.layout.size, (8, 8))
+        self.assertEqual(app.request.settings, first.effective(app.settings()))
+        self.assertIn('[개별]', app.tree.set(first.id, 'file'))
+        self.assertIsNone(second.override)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save()
+            self.wait_batch()
+        self.assertEqual(first.job.settings, app.request.settings)
+        self.assertEqual(second.job.settings.outer, 3)
+        with Image.open(first.result) as gif:
+            self.assertEqual(gif.size, (8, 8))
+        with patch('app.GridDialog') as dialog:
+            dialog.return_value.restore = True
+            app.adjust_btn.invoke()
+        self.assertIsNone(first.override)
+        self.assertNotIn('[개별]', app.tree.set(first.id, 'file'))
+        self.assertEqual(app.request.settings.outer, 3)
+
+    def test_single_export_uses_override_after_preset_change(self):
+        from worklist import GridOverride
+        app = self.app
+        app.vars['outer'].set('1')
+        app.trim.set(False)
+        with patch('app.simpledialog.askstring', return_value='공통'):
+            app.save_current()
+        app.vars['outer'].set('0')
+        app.add_files(self.paths[:1])
+        item = app.work.items[app.current]
+        item.override = GridOverride(2, 3)
+        app.apply_preset('공통')
+        self.wait_preview()
+        self.assertEqual(app.request.settings.outer, 2)
+        self.assertEqual(app.request.settings.gutter, 3)
+        self.assertEqual(app.settings().gutter, 0)
+        self.assertEqual(app.layout.size, (6, 6))
+        dest = self.folder / 'output.gif'
+        with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+             patch('app.messagebox.showinfo') as success:
+            app.save()
+            self.wait_batch()
+            success.assert_called_once()
+        with Image.open(dest) as gif:
+            self.assertEqual(gif.size, app.layout.size)

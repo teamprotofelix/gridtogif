@@ -74,7 +74,7 @@ def targets(items, mode):
 
 
 def snapshot(items, settings=None, folder=None):
-    return tuple(Job(i.id, i.path, settings if settings is not None else i.job.settings,
+    return tuple(Job(i.id, i.path, i.effective(settings) if settings is not None else i.job.settings,
                      Path(folder) if folder is not None else i.job.folder) for i in items)
 
 
