@@ -5,13 +5,15 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from dataclasses import replace
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import save_gif, single_destination
 from preview import PreviewWorker, Request
 from batch import Settings, Update, apply_update, explain_failure, run_jobs, snapshot, targets
-from worklist import WorkList, folder_images
+from worklist import GridOverride, WorkList, folder_images
+from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
 BG = '#141a24'
 PANEL = '#202938'
@@ -20,8 +22,58 @@ MUTED = '#aab9cc'
 ACCENT = '#69c4f5'
 
 
+class GridDialog(simpledialog.Dialog):
+    def __init__(self, parent, item, common):
+        self.item = item
+        self.common = common
+        self.restore = False
+        super().__init__(parent, '이 파일만 조정')
+
+    def body(self, master):
+        self.configure(bg=BG)
+        master.configure(bg=BG)
+        active = self.item.effective(self.common)
+        ttk.Label(master, text=self.item.path.name, wraplength=360,
+                  foreground=ACCENT).grid(row=0, columnspan=2, sticky='w', pady=6)
+        self.inputs = []
+        for row, (name, value) in enumerate([('외곽 (px)', active.outer),
+                                           ('격자 간격 (px)', active.gutter)], 1):
+            ttk.Label(master, text=name).grid(row=row, column=0, sticky='w', pady=4)
+            field = ttk.Spinbox(master, from_=0, to=2000, width=8)
+            field.set(str(value))
+            field.grid(row=row, column=1, sticky='e', padx=(12, 0))
+            self.inputs.append(field)
+        text = f'공통값  외곽 {self.common.outer}px · 간격 {self.common.gutter}px'
+        ttk.Label(master, text=text, style='Muted.TLabel').grid(row=3, columnspan=2, pady=6)
+        return self.inputs[0]
+
+    def buttonbox(self):
+        row = ttk.Frame(self, padding=8)
+        row.pack(fill='x')
+        ttk.Button(row, text='공통값으로 복귀', command=self.reset,
+                   state='normal' if self.item.override else 'disabled').pack(side='left')
+        ttk.Button(row, text='취소', width=-1, command=self.cancel).pack(side='right')
+        ttk.Button(row, text='적용', width=-1, style='Primary.TButton',
+                   command=self.ok).pack(side='right', padx=6)
+        self.bind('<Return>', self.ok)
+        self.bind('<Escape>', self.cancel)
+
+    def reset(self):
+        self.restore = True
+        self.cancel()
+
+    def validate(self):
+        try:
+            self.result = GridOverride(*(int(field.get()) for field in self.inputs))
+        except ValueError:
+            messagebox.showerror('보정 오류', '외곽과 간격에 0~2000 사이의 정수를 입력하세요.', parent=self)
+            return False
+        return True
+
+
 class App:
-    def __init__(self, root):
+    def __init__(self, root, config_path=None):
+        self.config_path = config_path or preset_path()
         self.root = root
         root.title('Grid to GIF | 이미지 분할 · GIF 제작')
         root.geometry('1120x760')
@@ -70,6 +122,9 @@ class App:
         s.configure('TLabelframe.Label', background=BG, foreground=ACCENT, font=('Segoe UI', 10, 'bold'))
         s.configure('TButton', background=PANEL, foreground=FG, padding=(10,6), bordercolor='#45566b')
         s.map('TButton', background=[('active','#34465d')], foreground=[('disabled','#687689')])
+        s.configure('TMenubutton', background=PANEL, foreground=FG, padding=(8, 6),
+                    arrowcolor=FG, bordercolor='#45566b')
+        s.map('TMenubutton', background=[('active', '#34465d')])
         s.configure('Primary.TButton', background='#1474ad', foreground='white', font=('Segoe UI',10,'bold'))
         s.map('Primary.TButton', background=[('active','#218bca'),('disabled','#33475a')])
         s.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=FG,
@@ -112,7 +167,13 @@ class App:
         self.options_btn = ttk.Button(top, text='설정 접기', command=self.toggle_settings, width=-1)
         self.options_btn.pack(side='right')
         self.notice = ttk.Label(top, style='Muted.TLabel')
+        self.preset_btn = ttk.Menubutton(top, text='프리셋', width=-1)
+        self.preset_btn.pack(side='right', padx=(0, 6))
+        self.preset_menu = tk.Menu(self.preset_btn, tearoff=False, bg=PANEL, fg=FG,
+                                   activebackground='#1474ad', activeforeground='white')
+        self.preset_btn.configure(menu=self.preset_menu)
         self.notice.pack(side='left', padx=4)
+        self.load_preset_menu()
 
         footer = ttk.Frame(outer)
         footer.pack(side='bottom', fill='x', pady=(8, 0))
@@ -218,6 +279,9 @@ class App:
         for name in ('원본', '재생', '나란히'):
             ttk.Radiobutton(modes, text=name, variable=self.mode, value=name,
                             command=self.show_mode, style='Toolbutton').pack(side='left', padx=2)
+        self.adjust_btn = ttk.Button(modes, text='이 파일만 조정', width=-1,
+                                     command=self.adjust_current)
+        self.adjust_btn.pack(side='right')
         bottom = ttk.Frame(preview)
         bottom.pack(side='bottom', fill='x', pady=(6, 0))
         for title, command in [('이전', lambda: self.step(-1)), ('일시정지', self.toggle),
@@ -285,6 +349,88 @@ class App:
             self.index = (self.index + delta) % len(self.preview_frames)
             self.show_frame()
 
+    def load_preset_menu(self):
+        self.preset_menu.delete(0, 'end')
+        self.preset_menu.add_command(label='현재 설정 저장…', command=self.save_current)
+        self.preset_menu.add_separator()
+        try:
+            self.presets = load_presets(self.config_path)
+        except (OSError, ValueError) as exc:
+            self.presets = {}
+            self.notice.configure(text='프리셋 읽기 실패')
+            self.preset_menu.add_command(label='읽기 오류 확인…',
+                                         command=lambda error=exc: self.preset_error(error))
+            return
+        if not self.presets:
+            self.preset_menu.add_command(label='저장된 프리셋 없음', state='disabled')
+        for name in sorted(self.presets, key=str.casefold):
+            self.preset_menu.add_command(label=name, command=lambda n=name: self.apply_preset(n))
+
+    def preset_error(self, error):
+        messagebox.showerror('프리셋 파일 오류',
+                             f'{error}\n{self.config_path}\n기존 파일은 유지됩니다. 파일 형식과 접근 권한을 확인하세요.')
+
+    def save_current(self):
+        try:
+            settings = self.settings()
+        except ValueError as exc:
+            messagebox.showerror('설정 오류', str(exc))
+            return
+        trim = self.trim.get()
+        if not trim:
+            # Preserve the disabled input for when grid removal is turned back on.
+            raw = self.vars['gutter'].get()
+            if raw.isdecimal() and len(raw) <= 4 and int(raw) <= 2000:
+                settings = replace(settings, gutter=int(raw))
+        name = simpledialog.askstring('현재 설정 저장', '공통 설정의 이름을 입력하세요. 파일별 보정은 제외됩니다.',
+                                      parent=self.root)
+        if name is None:
+            return
+        name = name.strip()
+        if name in self.presets and not messagebox.askyesno('프리셋 교체', f'‘{name}’ 설정을 교체할까요?'):
+            return
+        try:
+            validate_name(name)
+        except ValueError as exc:
+            messagebox.showerror('이름 오류', str(exc))
+            return
+        try:
+            save_preset(self.config_path, name, Preset(settings, trim))
+        except (OSError, ValueError) as exc:
+            self.preset_error(exc)
+            return
+        self.load_preset_menu()
+        self.notice.configure(text='저장 완료' if self.compact else f'저장 · {name}')
+
+    def apply_preset(self, name):
+        preset = self.presets[name]
+        settings = preset.settings
+        for key in self.fields:
+            self.vars[key].set(str(getattr(settings, key)))
+        self.vars['direction'].set('세로 우선' if settings.column_first else '가로 우선')
+        self.vars['loop'].set('무한 반복' if settings.infinite else '한 번만')
+        self.vars['background'].set('흰색' if settings.background == 'white' else '검정색')
+        self.reverse.set(settings.reverse)
+        self.pingpong.set(settings.pingpong)
+        self.trim.set(preset.trim)
+        self.notice.configure(text='적용 완료' if self.compact else f'적용 · {name}')
+
+    def adjust_current(self):
+        if self.busy or not self.current:
+            return
+        item = self.work.items[self.current]
+        try:
+            common = self.settings()
+        except ValueError as exc:
+            messagebox.showerror('설정 오류', str(exc))
+            return
+        dialog = GridDialog(self.root, item, common)
+        if dialog.restore or dialog.result is not None:
+            item.override = None if dialog.restore else dialog.result
+            self.render(item)
+            self.worker.invalidate()
+            self.refresh()
+
     def preset(self,r,c):
         self.vars['rows'].set(str(r)); self.vars['cols'].set(str(c))
 
@@ -350,7 +496,8 @@ class App:
     def render(self, item):
         state = '오류' if item.preview_error and item.state == '대기' else item.state
         icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○'}.get(state, '…')
-        self.tree.item(item.id, values=('☑' if item.checked else '☐', self.work.label(item),
+        label = ('[개별] ' if item.override else '') + self.work.label(item)
+        self.tree.item(item.id, values=('☑' if item.checked else '☐', label,
                                         f'{icon} {state}', item.size))
         if item.id == self.current:
             self.show_detail(item)
@@ -358,6 +505,8 @@ class App:
     def show_detail(self, item):
         lines = [str(item.path), item.preview_error, item.error,
                  str(item.result) if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
+        if item and item.override:
+            lines.insert(0, f'[개별] 외곽 {item.override.outer}px · 간격 {item.override.gutter}px')
         self.detail.configure(state='normal')
         self.detail.delete('1.0', 'end')
         self.detail.insert('1.0', '\n'.join(filter(None, lines)))
@@ -384,6 +533,7 @@ class App:
             self.update_controls()
 
     def update_controls(self):
+        self.adjust_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
         total = len(self.work.items)
         checked = len(self.work.checked)
         errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
@@ -489,6 +639,7 @@ class App:
         if not self.current:
             self.field_error.grid_remove()
             return
+        settings = self.work.items[self.current].effective(settings)
         source, frame = self.source_canvas, self.animation_canvas
         request = Request(self.path, settings, (source.winfo_width(), source.winfo_height()),
                           (frame.winfo_width(), frame.winfo_height()))
@@ -602,6 +753,7 @@ class App:
                 return
             if self.image is None:
                 return
+            settings = self.work.checked[0].effective(settings)
             layout, order = settings.plan(self.image)
         except ValueError as exc:
             messagebox.showerror('설정 오류', str(exc))

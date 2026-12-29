@@ -1,5 +1,5 @@
 """Ordered, session-only export items independent of Tk."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +13,16 @@ def folder_images(folder):
                   key=lambda p: p.name.casefold())
 
 
+@dataclass(frozen=True)
+class GridOverride:
+    outer: int
+    gutter: int
+
+    def __post_init__(self):
+        if not all(type(v) is int and 0 <= v <= 2000 for v in (self.outer, self.gutter)):
+            raise ValueError('외곽과 간격은 각각 0~2000px 사이여야 합니다.')
+
+
 @dataclass
 class Item:
     path: Path
@@ -24,6 +34,12 @@ class Item:
     error: str = ''
     preview_error: str = ''
     size: str = '—'
+    override: GridOverride | None = None
+
+    def effective(self, common):
+        if self.override is None:
+            return common
+        return replace(common, outer=self.override.outer, gutter=self.override.gutter)
 
 
 class WorkList:
