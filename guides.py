@@ -31,7 +31,20 @@ def _distance(a, b):
     return max(abs(x-y) for x, y in zip(a, b))
 
 
-def _profile(image, horizontal):
+def _near_neutral(channels, trim):
+    """Bound distance from black or white despite JPEG chroma bleed."""
+    # Use the same trimmed extremes as the ordinary flatness check. Bound
+    # every channel by the segment check's tolerance and BT.601 luma by 18.
+    if channels[1][-1-trim] <= 42:
+        r, g, b = (ch[-1-trim] for ch in channels[:3])
+    elif channels[1][trim] >= 255-42:
+        r, g, b = (255-ch[trim] for ch in channels[:3])
+    else:
+        return False
+    return max(r, g, b) <= 42 and 299*r + 587*g + 114*b <= 18*1000
+
+
+def _profile(image, horizontal, *, neutral=False):
     # Preserve every pixel along the measured axis, sampling across each line.
     w, h = image.size
     if horizontal:
@@ -47,8 +60,9 @@ def _profile(image, horizontal):
         channels = [sorted(row[c::4]) for c in range(4)]
         # Ignore sparse outliers, but reject visibly textured or transparent lines.
         trim = width // 16
-        flat = channels[3][trim] >= 248 and all(
-            ch[-1-trim]-ch[trim] <= 22 for ch in channels[:3])
+        opaque = channels[3][trim] >= 248
+        flat = opaque and (all(ch[-1-trim]-ch[trim] <= 22 for ch in channels[:3])
+                           or (neutral and _near_neutral(channels, trim)))
         lines.append((tuple(ch[width//2] for ch in channels[:3]), flat))
     return lines
 
@@ -235,7 +249,7 @@ def assess_grid(image):
         image = image.convert('RGBA')
     axes = []
     for horizontal in (False, True):
-        lines = _profile(image, horizontal)
+        lines = _profile(image, horizontal, neutral=True)
         candidates = []
         for count in range(2, 13):
             bands = _bands(lines, count)
