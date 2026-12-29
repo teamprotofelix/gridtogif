@@ -66,7 +66,7 @@ class PreviewCache:
             self.source_key = self.frame_key = None
             self.frames.clear()
         layout, order = settings.plan(self.original)
-        size = output_size(layout.size, settings.max_side)
+        size = layout.size if settings.output == 'photos' else output_size(layout.size, settings.max_side)
         source_size = fit(self.original.size, request.source_box)
         if self.source_key != (layout, source_size):
             self.source, self.coords = source_overlay(self.original, layout, source_size)

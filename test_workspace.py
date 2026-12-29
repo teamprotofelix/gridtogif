@@ -112,7 +112,9 @@ class WorkspaceTests(unittest.TestCase):
             self.root.tk.call('tk', 'scaling', percent / 75)
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
-            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn, app.auto_save_btn, app.save_btn, app.play_btn]:
+            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn,
+                           app.auto_save_btn, app.save_btn, app.play_btn, app.output_combo,
+                           app.format_combo, app.quality_spin]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -807,3 +809,64 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(uncertain.state, '대기')
         self.assertTrue(app.save_btn.instate(['!disabled']))
         self.assertEqual(skipped.state, '보류')
+
+    def test_single_photo_save_and_output_preset(self):
+        app = self.app
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        self.assertTrue(app.format_combo.instate(['disabled']))
+        app.vars['output'].set('개별 사진')
+        self.assertTrue(app.format_combo.instate(['readonly']))
+        self.assertTrue(app.quality_spin.instate(['disabled']))
+        app.vars['photo_format'].set('JPG')
+        self.assertTrue(app.quality_spin.instate(['!disabled']))
+        app.vars['quality'].set('101')
+        with self.assertRaises(ValueError):
+            app.settings()
+        app.vars['quality'].set('85')
+        self.wait_preview()
+        with patch('app.simpledialog.askstring', return_value='사진용'):
+            app.save_current()
+        with patch('app.filedialog.askdirectory', return_value=''):
+            app.save_btn.invoke()
+        self.assertFalse(app.busy)
+        self.assertIsNone(app.work.items[app.current].result)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)),                 patch('app.filedialog.asksaveasfilename') as gif_dialog:
+            app.save_btn.invoke()
+            self.wait_batch()
+            gif_dialog.assert_not_called()
+        item = app.work.items[app.current]
+        self.assertEqual(app.folder, item.result)
+        self.assertEqual(len(list(item.result.glob('*.jpg'))), 9)
+        self.assertFalse(list(self.folder.rglob('*.gif')))
+        app = self.restart()
+        app.apply_preset('사진용')
+        self.assertEqual(app.vars['output'].get(), '개별 사진')
+        self.assertEqual(app.settings().photo_format, 'JPG')
+        self.assertEqual(app.settings().quality, 85)
+
+    def test_automatic_both_and_held_photo_batch(self):
+        from test_measured import sheet
+        app = self.app
+        image, boxes = sheet((2, 6), (5,), (1, 3, 4, 7))
+        image.save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        app.vars['output'].set('GIF + 사진')
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        self.assertEqual(first.result, app.folder)
+        self.assertEqual(len(list(first.result.glob('*.gif'))), 1)
+        for n, box in enumerate(boxes, 1):
+            with Image.open(first.result / f'{first.path.stem}_{n:03d}.png') as file:
+                self.assertEqual(file.tobytes(), image.crop(box).tobytes())
+        app.vars['output'].set('개별 사진')
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.auto_batch_btn.invoke()
+            app.vars['output'].set('GIF')
+            self.wait_batch()
+        self.assertEqual(len(list(first.result.glob('*.png'))), 6)
+        self.assertFalse(list(first.result.glob('*.gif')))
+        self.assertEqual(second.state, '보류')
+        self.assertIsNone(second.result)

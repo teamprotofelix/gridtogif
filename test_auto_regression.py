@@ -27,5 +27,5 @@ class AutoRegressionTests(unittest.TestCase):
                     yield jpeg.convert('RGB'), boxes
 
         with TemporaryDirectory() as folder:
-            counts = verify(compressed(), Path(folder))
+            counts = verify(compressed(), Path(folder), include_photos=True)
         self.assertEqual(counts, {'완료': 2})

@@ -17,6 +17,8 @@ from batch import (Job, Settings, Update, apply_update, explain_failure, process
 from worklist import GridOverride, WorkList, folder_images
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
+OUTPUTS = {'GIF': 'gif', '개별 사진': 'photos', 'GIF + 사진': 'both'}
+
 BG = '#141a24'
 PANEL = '#202938'
 FG = '#e9eef7'
@@ -348,6 +350,7 @@ class App:
         self.events = queue.Queue()
         self.vars = {k: tk.StringVar(value=v) for k,v in dict(
             rows='3', cols='3', outer='0', gutter='0', duration='200', limit='0',
+            output='GIF', photo_format='PNG', quality='95',
             max_side='0', direction='가로 우선', background='흰색', loop='무한 반복').items()}
         self.reverse = tk.BooleanVar(value=False)
         self.pingpong = tk.BooleanVar(value=False)
@@ -357,6 +360,9 @@ class App:
         self.build()
         for v in [*self.vars.values(), self.reverse, self.pingpong, self.trim]:
             v.trace_add('write', self.schedule_refresh)
+        for key in ('output', 'photo_format'):
+            self.vars[key].trace_add('write', self.sync_output)
+        self.sync_output()
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self.root.bind('<Destroy>', self.on_destroy, add=True)
         self.poll_job = self.root.after(20, self.poll)
@@ -439,6 +445,20 @@ class App:
         self.count.pack(side='left')
         self.status = ttk.Label(footer, style='Muted.TLabel', width=1)
         self.status.pack(side='left', fill='x', expand=True, padx=10)
+
+        output = ttk.Frame(outer)
+        output.pack(side='bottom', fill='x', pady=(6, 0))
+        ttk.Label(output, text='저장 방식', foreground=ACCENT).pack(side='left')
+        self.output_combo = self.combo(output, 'output', list(OUTPUTS), 12)
+        self.output_combo.pack(side='left', padx=(6, 14))
+        ttk.Label(output, text='사진 형식').pack(side='left')
+        self.format_combo = self.combo(output, 'photo_format', ['PNG', 'JPG'], 5)
+        self.format_combo.pack(side='left', padx=(6, 14))
+        ttk.Label(output, text='JPG 품질').pack(side='left')
+        self.quality_spin = self.spin(output, 'quality', 1, 100, width=4)
+        self.quality_spin.pack(side='left', padx=6)
+        self.output_hint = ttk.Label(output, style='Muted.TLabel', width=1)
+        self.output_hint.pack(side='left', fill='x', expand=True, padx=6)
 
         recovery = ttk.Frame(outer)
         recovery.pack(side='bottom', fill='x', pady=(6, 0))
@@ -663,6 +683,8 @@ class App:
         settings = preset.settings
         for key in self.fields:
             self.vars[key].set(str(getattr(settings, key)))
+        self.vars['output'].set(next(name for name, mode in OUTPUTS.items() if mode == settings.output))
+        self.vars['photo_format'].set(settings.photo_format)
         self.vars['direction'].set('세로 우선' if settings.column_first else '가로 우선')
         self.vars['loop'].set('무한 반복' if settings.infinite else '한 번만')
         self.vars['background'].set('흰색' if settings.background == 'white' else '검정색')
@@ -799,6 +821,14 @@ class App:
                 self.render(item)
             self.update_controls()
 
+    def sync_output(self, *_):
+        photos = self.vars['output'].get() != 'GIF'
+        jpg = photos and self.vars['photo_format'].get() == 'JPG'
+        self.format_combo.configure(state='readonly' if photos else 'disabled')
+        self.quality_spin.configure(state='normal' if jpg else 'disabled')
+        self.output_hint.configure(text='사진은 원본 크기' if photos else '')
+        self.update_controls()
+
     def update_controls(self):
         self.auto_save_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
@@ -832,8 +862,8 @@ class App:
             self.folder = None
             self.folder_btn.configure(state='disabled')
             self.destination.configure(text='')
-        self.save_btn.configure(text=f'신규 {len(new)}장 저장…' if total > 1 else 'GIF 저장…',
-                                state='normal' if enabled else 'disabled')
+        label = f'신규 {len(new)}장 저장…' if total > 1 else self.vars['output'].get() + ' 저장…'
+        self.save_btn.configure(text=label, state='normal' if enabled else 'disabled')
 
     def preview_selected(self, event=None):
         selection = self.tree.selection()
@@ -867,10 +897,12 @@ class App:
 
     def settings(self, *, automatic=False):
         labels = {'rows': '행', 'cols': '열', 'outer': '외곽', 'gutter': '간격',
-                  'duration': '프레임 시간', 'limit': '프레임 수', 'max_side': '최대 변'}
+                  'duration': '프레임 시간', 'limit': '프레임 수', 'max_side': '최대 변', 'quality': 'JPG 품질'}
         # Automatic jobs replace the grid after detection. Manual geometry
         # (even an invalid draft) must not constrain the GIF controls.
         v = dict(rows=1, cols=1, outer=0, gutter=0) if automatic else {}
+        output = OUTPUTS[self.vars['output'].get()]
+        photo_format = self.vars['photo_format'].get()
         for key in labels.keys() - v.keys():
             self.fields[key].state(['!invalid'])
         for key in labels:
@@ -888,10 +920,14 @@ class App:
                 if not low <= v[key] <= high or (key == 'duration' and v[key] % 10):
                     raise ValueError
             except ValueError:
+                if key == 'quality' and (output == 'gif' or photo_format == 'PNG'):
+                    v[key] = 95
+                    continue
                 field.state(['invalid'])
                 unit = 'ms (10ms 단위)' if key == 'duration' else ''
                 raise ValueError(f'{labels[key]} 입력 범위는 {low}~{high}{unit}입니다.') from None
-        return Settings(**v, column_first=self.vars['direction'].get() == '세로 우선',
+        return Settings(**v, output=output, photo_format=photo_format,
+                        column_first=self.vars['direction'].get() == '세로 우선',
                         reverse=self.reverse.get(), pingpong=self.pingpong.get(),
                         infinite=self.vars['loop'].get() == '무한 반복',
                         background='white' if self.vars['background'].get() == '흰색' else 'black')
@@ -964,6 +1000,8 @@ class App:
         width, height = self.output_size
         text = (f'{layout.rows}×{layout.cols} · {len(self.order)}프레임 · {width}×{height}px'
                 f' · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS')
+        if self.request.settings.output == 'photos':
+            text = f'{layout.rows}×{layout.cols} · 사진 {len(self.order)}장 · {width}×{height}px'
         if any(layout.remainder):
             text += f' · 잔여 {layout.remainder[0]}/{layout.remainder[1]}px 제외'
         self.status.configure(text=text)
@@ -1022,7 +1060,7 @@ class App:
         try:
             settings = self.settings(automatic=True)
         except ValueError as exc:
-            messagebox.showerror('GIF 설정 오류', str(exc))
+            messagebox.showerror('저장 설정 오류', str(exc))
             return
         folder = self.choose_folder(items)
         if folder:
@@ -1038,7 +1076,7 @@ class App:
         try:
             job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent, automatic=True)
         except ValueError as exc:
-            messagebox.showerror('GIF 설정 오류', str(exc))
+            messagebox.showerror('저장 설정 오류', str(exc))
             return
         self.busy = True
         self.update_controls()
@@ -1063,7 +1101,7 @@ class App:
     def auto_event(self, update):
         job = update.job
         if update.frame:
-            self.frame_status.configure(text=f'프레임 {update.frame}/{update.total}')
+            self.frame_status.configure(text=f'진행 {update.frame}/{update.total}')
             self.summary.configure(text=f'자동 저장 중 · {job.path.name}')
             self.bar.configure(maximum=update.total, value=update.frame)
             return
@@ -1073,7 +1111,7 @@ class App:
         if update.result:
             # Keep the manual preview and any per-file edits independent.
             apply_update(item, update)
-            self.folder = job.folder
+            self.folder = job.folder if job.settings.output == 'gif' else update.result
             self.bar.configure(maximum=1, value=1)
             message = item.auto_note
         else:
@@ -1094,8 +1132,9 @@ class App:
             return
         try:
             settings = self.settings()
-            if len(self.work.items) > 1:
-                items = targets(self.work.items.values(), 'new')
+            if len(self.work.items) > 1 or settings.output != 'gif':
+                items = (targets(self.work.items.values(), 'new')
+                         if len(self.work.items) > 1 else self.work.checked)
                 if items:
                     folder = self.choose_folder(items)
                     if folder:
@@ -1144,7 +1183,7 @@ class App:
         threading.Thread(target=worker,daemon=True).start()
 
     def choose_folder(self, items):
-        folder = filedialog.askdirectory(title='GIF를 저장할 폴더 선택',
+        folder = filedialog.askdirectory(title='결과를 저장할 폴더 선택',
                                          initialdir=items[0].path.parent)
         return Path(folder) if folder else None
 
@@ -1262,7 +1301,7 @@ class App:
     def batch_event(self, update):
         job = update.job
         if update.frame:
-            self.frame_status.configure(text=f'프레임 {update.frame}/{update.total}')
+            self.frame_status.configure(text=f'진행 {update.frame}/{update.total}')
             return
         item = self.work.items[job.id]
         apply_update(item, update)
@@ -1272,6 +1311,8 @@ class App:
             self.destination.configure(text=f'{job.path.name} → {self.folder}')
             self.frame_status.configure(text='자동 분석 중' if job.automatic else '불러오는 중')
             return
+        if self.total == 1 and update.result and job.settings.output != 'gif':
+            self.folder = update.result
         self.remaining.pop(job.id)
         self.success += update.state == '완료'
         self.failed += update.state == '실패'
@@ -1349,7 +1390,7 @@ class App:
 
     def close(self):
         if self.busy:
-            messagebox.showinfo('저장 중','GIF 저장이 끝난 뒤 종료해 주세요.'); return
+            messagebox.showinfo('저장 중','저장이 끝난 뒤 종료해 주세요.'); return
         self.cancel_timer()
         if self.refresh_job is not None:
             self.root.after_cancel(self.refresh_job)
