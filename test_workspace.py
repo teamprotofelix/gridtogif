@@ -528,3 +528,59 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(second.job.settings, app.settings())
         with Image.open(first.result) as gif:
             self.assertEqual((gif.size, gif.n_frames), ((20, 20), 8))
+
+    def test_measured_auto_reopen_and_switch(self):
+        from app import GridDialog
+        from test_measured import sheet
+        from batch import snapshot
+        app = self.app
+        image, boxes = sheet((2, 6), (5,), (1, 3, 4, 7))
+        image.save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+
+        def inspect(scan, approve):
+            observed = []
+            deadline = time.monotonic() + 5
+
+            def check(dialog):
+                if dialog.analysis_job is not None and time.monotonic() < deadline:
+                    self.root.after(20, check, dialog)
+                    return
+                try:
+                    observed.append(dialog.draft()[1].boxes)
+                    if not scan:
+                        dialog.uniform_btn.invoke()
+                        observed.append(dialog.draft()[0].measured)
+                finally:
+                    if approve:
+                        dialog.ok()
+                    else:
+                        dialog.cancel()
+
+            def start():
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+                if scan:
+                    dialog.auto_btn.invoke()
+                self.root.after(20, check, dialog)
+
+            self.root.after(80, start)
+            app.adjust_btn.invoke()
+            self.assertEqual(observed, [boxes] if scan else [boxes, None])
+
+        inspect(True, True)
+        original = first.override
+        self.assertEqual(app.request.settings.plan(image)[0].boxes, boxes)
+        self.assertIsNone(second.override)
+        inspect(False, False)
+        self.assertEqual(first.override, original)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save()
+            self.wait_batch()
+        with Image.open(first.result) as gif:
+            self.assertEqual((gif.size, gif.n_frames), ((48, 38), 6))
+        self.wait_preview()
+        inspect(False, True)
+        self.assertIsNone(first.override.measured)
+        self.assertEqual(snapshot([first])[0].settings.measured, original.measured)

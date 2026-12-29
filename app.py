@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import grid_layout, save_gif, single_destination
-from guides import boundary_points, detect_grid, suggest, viewport
+from guides import boundary_points, detect_measured, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import Settings, Update, apply_update, explain_failure, run_jobs, snapshot, targets
 from worklist import GridOverride, WorkList, folder_images
@@ -39,6 +39,7 @@ class GridDialog(simpledialog.Dialog):
         master.configure(bg=BG)
         active = self.item.effective(self.common)
         self.dimensions = (active.rows, active.cols) if self.item.override and self.item.override.rows else None
+        self.measured = active.measured
         title = self.item.path.name
         ttk.Label(master, text=title, wraplength=620, foreground=ACCENT).pack(anchor='w', pady=5)
         grid = ttk.Frame(master)
@@ -61,8 +62,11 @@ class GridDialog(simpledialog.Dialog):
             field.pack(side='left', padx=(5, 12))
             self.inputs.append(field)
             self.values.append(var)
+        self.uniform_btn = ttk.Button(grid, text='균일값으로 전환', width=-1,
+                                      command=self.use_uniform)
         if self.image is not None:
             self.build_view(master, controls)
+        self.sync_measurement()
         text = f'공통값  {self.common.rows}행 × {self.common.cols}열 · 외곽 {self.common.outer}px · 간격 {self.common.gutter}px'
         ttk.Label(master, text=text, style='Muted.TLabel').pack(anchor='w', pady=4)
         return self.inputs[0]
@@ -95,18 +99,40 @@ class GridDialog(simpledialog.Dialog):
         for var in self.values:
             var.trace_add('write', self.redraw)
 
+    def sync_measurement(self):
+        for field in self.inputs:
+            field.configure(state='disabled' if self.measured else 'normal')
+        if self.measured:
+            self.uniform_btn.pack(side='right', padx=4)
+            if self.image is not None:
+                self.note.configure(text=self.measured.description())
+        else:
+            self.uniform_btn.pack_forget()
+        if self.image is not None:
+            self.suggest_btn.configure(state='disabled' if self.measured else 'normal')
+
+    def use_uniform(self):
+        self.measured = None
+        self.sync_measurement()
+        if self.image is not None:
+            self.note.configure(text='모든 경계에 균일한 외곽과 간격을 적용합니다.')
+            self.redraw()
+
     def show_dimensions(self):
         rows, cols = self.dimensions or (self.common.rows, self.common.cols)
         scope = '개별' if self.dimensions else '공통'
         self.grid_label.configure(text=f'{scope} 배열 · {rows}행 × {cols}열 · {rows*cols}칸')
 
     def draft(self):
-        values = GridOverride(*(int(var.get()) for var in self.values), *(self.dimensions or ()))
+        values = GridOverride(*(int(var.get()) for var in self.values), *(self.dimensions or ()),
+                              measured=self.measured)
         layout = None
         if self.image is not None:
             rows, cols = self.dimensions or (self.common.rows, self.common.cols)
-            layout = grid_layout(*self.image.size, rows, cols,
-                                 values.outer, values.gutter)
+            if self.measured:
+                layout = self.measured.layout(self.image.size, rows, cols)
+            else:
+                layout = grid_layout(*self.image.size, rows, cols, values.outer, values.gutter)
         return values, layout
 
     def move_point(self, delta):
@@ -160,6 +186,7 @@ class GridDialog(simpledialog.Dialog):
     def analyze(self, auto=False):
         if self.analysis_job is not None:
             return
+        self.uniform_btn.configure(state='disabled')
         self.auto_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
         self.note.configure(text='격자선 확인 중…')
@@ -170,7 +197,7 @@ class GridDialog(simpledialog.Dialog):
 
         def worker():
             try:
-                candidate = detect_grid(image) if auto else suggest(image, rows, cols)
+                candidate = detect_measured(image) if auto else suggest(image, rows, cols)
                 results.put((candidate, None))
             except Exception as exc:
                 results.put((None, str(exc) or type(exc).__name__))
@@ -183,7 +210,8 @@ class GridDialog(simpledialog.Dialog):
                 return
             self.analysis_job = None
             self.auto_btn.configure(state='normal')
-            self.suggest_btn.configure(state='normal')
+            self.uniform_btn.configure(state='normal')
+            self.sync_measurement()
             if error:
                 self.note.configure(text=f'분석 실패 · {error}')
             elif candidate is None:
@@ -192,11 +220,23 @@ class GridDialog(simpledialog.Dialog):
                 self.note.configure(text='입력값이 바뀌어 추천을 취소했습니다.')
             else:
                 if auto:
-                    self.dimensions = candidate[:2]
+                    self.dimensions = candidate.dimensions
                     self.show_dimensions()
                     self.point = 0
                     self.origin = None
-                outer, gap = candidate[-2:]
+                    margins = candidate.uniform()
+                    self.measured = None if margins else candidate
+                    if self.measured:
+                        # Provide valid starting values if the user switches
+                        # back to uniform controls after an automatic scan.
+                        self.values[0].set(str(min(candidate.edges)))
+                        self.values[1].set(str(min(candidate.gaps(candidate.xs)
+                                                   + candidate.gaps(candidate.ys))))
+                        self.sync_measurement()
+                        return
+                    self.sync_measurement()
+                    candidate = margins
+                outer, gap = candidate
                 self.values[0].set(str(outer))
                 self.values[1].set(str(gap))
                 self.note.configure(text=f'추천 외곽 {outer}px · 간격 {gap}px — 확인 후 이 파일에 적용하세요.')
@@ -673,7 +713,9 @@ class App:
                  str(item.result) if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
         if item and item.override:
             grid = f'{item.override.rows}×{item.override.cols} · ' if item.override.rows else ''
-            lines.insert(0, f'[개별] {grid}외곽 {item.override.outer}px · 간격 {item.override.gutter}px')
+            details = (item.override.measured.description() if item.override.measured else
+                       f'외곽 {item.override.outer}px · 간격 {item.override.gutter}px')
+            lines.insert(0, f'[개별] {grid}{details}')
         self.detail.configure(state='normal')
         self.detail.delete('1.0', 'end')
         self.detail.insert('1.0', '\n'.join(filter(None, lines)))
