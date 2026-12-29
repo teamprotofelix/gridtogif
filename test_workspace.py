@@ -908,3 +908,68 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(first.override.measured.boxes, BOXES)
         self.assertIsNone(second.override)
         self.assertEqual(app.request.settings.plan(collage())[0].boxes, BOXES)
+
+    def test_manual_collage_edit_and_export(self):
+        from app import GridDialog
+        from collage_editor import CollageEditor
+        from types import SimpleNamespace
+        app = self.app
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        item = app.work.items[app.current]
+        observed = []
+
+        def edit(dialog, cancel):
+            editor = next(w for w in dialog.winfo_children() if isinstance(w, CollageEditor))
+            try:
+                if cancel:
+                    editor.delete()
+                    return
+
+                def drag(a, b):
+                    def event(x, y):
+                        return SimpleNamespace(x=x*editor.sx, y=y*editor.sy)
+                    editor.begin(event(*a))
+                    editor.drag(event(*b))
+                    editor.finish(event(*b))
+
+                drag((1, 1), (12, 26))
+                drag((12, 26), (13, 27))
+                drag((7, 10), (8, 11))
+                editor.select(None)
+                drag((29, 29), (15, 1))
+                observed.append(editor.commit((13, 1, 29, 29)))
+                editor.delete()
+                editor.undo()
+                observed.append(editor.boxes.copy())
+                editor.fields[2].set('15')
+                editor.ok()
+            finally:
+                if editor.winfo_exists():
+                    editor.cancel()
+
+        def start():
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+            try:
+                for cancel in (False, True):
+                    self.root.after(60, edit, dialog, cancel)
+                    dialog.edit_btn.invoke()
+                    observed.append(dialog.measured.boxes)
+                dialog.ok()
+            finally:
+                if dialog.winfo_exists():
+                    dialog.cancel()
+
+        self.root.after(80, start)
+        with patch('app.messagebox.askyesno', return_value=True):
+            app.adjust_btn.invoke()
+        expected = ((15, 1, 30, 29), (2, 2, 14, 28))
+        self.assertEqual(observed, [False, [(2, 2, 14, 28), (15, 1, 29, 29)], expected, expected])
+        self.assertEqual(item.override.measured.boxes, expected)
+        app.vars['output'].set('개별 사진')
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save()
+            self.wait_batch()
+        for n, box in enumerate(expected, 1):
+            with Image.open(item.result / f'{item.path.stem}_{n:03d}.png') as photo:
+                self.assertEqual(photo.size, (box[2]-box[0], box[3]-box[1]))

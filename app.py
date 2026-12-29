@@ -10,7 +10,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import Collage, grid_layout, save_gif, single_destination
-from guides import Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
+from collage_editor import CollageEditor
+from guides import Assessment, Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, explain_failure, process,
                    recovery_jobs, run_jobs, snapshot, targets)
@@ -82,6 +83,8 @@ class GridDialog(simpledialog.Dialog):
         self.suggest_btn = ttk.Button(controls, text='추천값 미리보기', width=-1,
                                       command=self.analyze)
         self.suggest_btn.pack(side='right')
+        self.edit_btn = ttk.Button(controls, text='영역 편집', width=-1, command=self.edit_boxes)
+        self.edit_btn.pack(side='right', padx=4)
         self.verdict = ttk.Label(master, wraplength=650)
         self.verdict.pack(anchor='w')
         self.note = ttk.Label(master, style='Muted.TLabel', wraplength=650)
@@ -128,7 +131,7 @@ class GridDialog(simpledialog.Dialog):
         color = ACCENT if result.confidence is Confidence.HIGH else '#ffd15f'
         self.verdict.configure(text=result.message, foreground=color)
         if held:
-            self.note.configure(text='기존 설정을 유지합니다. 수동 조정하거나 취소하세요.')
+            self.note.configure(text='기존 설정을 유지합니다. 영역 편집에서 직접 그리거나 취소하세요.')
 
     def sync_measurement(self):
         for field in self.inputs:
@@ -219,6 +222,24 @@ class GridDialog(simpledialog.Dialog):
             px, py = left+cx-x, top+cy-y
             cv.create_oval(px-8, py-8, px+8, py+8, outline='#ffd15f', width=2)
 
+    def edit_boxes(self):
+        current = self.measured if isinstance(self.measured, Collage) else None
+        result = CollageEditor(self, self.image, current).result
+        if result is not None:
+            self.set_collage(Assessment(Confidence.REVIEW,
+                                         f'편집한 영역 {len(result.boxes)}개를 확인하세요.', result))
+
+    def set_collage(self, assessment):
+        self.point = 0
+        self.origin = None
+        self.dimensions = None
+        self.measured = assessment.grid
+        for var in self.values:
+            var.set('0')
+        self.show_dimensions()
+        self.sync_measurement()
+        self.show_assessment(assessment)
+
     def analyze(self, auto=False, collage=False):
         if self.analysis_job is not None:
             return
@@ -226,6 +247,7 @@ class GridDialog(simpledialog.Dialog):
         self.uniform_btn.configure(state='disabled')
         self.auto_btn.configure(state='disabled')
         self.collage_btn.configure(state='disabled')
+        self.edit_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
         self.note.configure(text='격자선 확인 중…')
         before = tuple(var.get() for var in self.values)
@@ -254,6 +276,7 @@ class GridDialog(simpledialog.Dialog):
             self.apply_btn.configure(state='disabled' if held else 'normal')
             self.auto_btn.configure(state='normal')
             self.collage_btn.configure(state='normal')
+            self.edit_btn.configure(state='normal')
             self.uniform_btn.configure(state='normal')
             self.sync_measurement()
             if error:
@@ -272,13 +295,7 @@ class GridDialog(simpledialog.Dialog):
                     self.point = 0
                     self.origin = None
                     if isinstance(candidate, Collage):
-                        self.dimensions = None
-                        self.measured = candidate
-                        for var in self.values:
-                            var.set('0')
-                        self.show_dimensions()
-                        self.sync_measurement()
-                        self.show_assessment(result)
+                        self.set_collage(result)
                         return
                     self.dimensions = candidate.dimensions
                     margins = candidate.uniform()
