@@ -162,7 +162,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def delayed(path):
             threads.append(threading.get_ident())
-            if path == self.paths[0]:
+            if path.samefile(self.paths[0]):
                 entered.set()
                 release.wait(5)
             return load_image(path)
@@ -175,7 +175,7 @@ class WorkspaceTests(unittest.TestCase):
             release.set()
             self.wait_preview()
         self.assertNotIn(threading.get_ident(), threads)
-        self.assertEqual(app.path, self.paths[1])
+        self.assertTrue(app.path.samefile(self.paths[1]))
         self.assertEqual(app.preview_frames[0].getpixel((0, 0)), (0, 0, 255))
         self.assertEqual(next(iter(app.work.items.values())).size, '—')
 
