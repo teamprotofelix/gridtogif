@@ -14,13 +14,14 @@ LAYOUTS = (
 )
 
 
-def evaluate(paths):
+def evaluate(paths, *, coloured=False):
     counts = Counter()
     for path in paths:
         with Image.open(path) as source:
             photo = source.convert('RGB')
         for boxes in LAYOUTS:
-            for background in ('white', 'black'):
+            backgrounds = ('#6953a7', '#6b8097') if coloured else ('white', 'black')
+            for background in backgrounds:
                 sheet = Image.new('RGB', (556, 510), background)
                 for x, y, right, bottom in boxes:
                     sheet.paste(ImageOps.fit(photo, (right-x, bottom-y)), (x, y))
@@ -37,4 +38,6 @@ def evaluate(paths):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('photos', nargs='+')
-    print(evaluate(parser.parse_args().photos))
+    parser.add_argument('--coloured', action='store_true', help='Use purple and blue-grey borders')
+    args = parser.parse_args()
+    print(evaluate(args.photos, coloured=args.coloured))

@@ -316,6 +316,20 @@ def _runs(projection, origin):
     return spans
 
 
+def _supported_box(mask, box):
+    """Sparse edges often indicate a logo or a stripe inside a photograph."""
+    x, y, r, b = box
+    pixels = mask.load()
+    xs, ys = _samples(x, r), _samples(y, b)
+    for col in (x, r-1):
+        if sum(bool(pixels[col, t]) for t in ys) < 3:
+            return False
+    for row in (y, b-1):
+        if sum(bool(pixels[t, row]) for t in xs) < 3:
+            return False
+    return True
+
+
 def _split_mask(mask):
     # Recompute projections inside each piece to find T-shaped junctions.
     # A missed small piece is more harmful than withholding the whole proposal.
@@ -335,6 +349,8 @@ def _split_mask(mask):
         for y, b in ys:
             for x, r in xs:
                 if len(xs) == len(ys) == 1:
+                    if not _supported_box(mask, (x, y, r, b)):
+                        return None
                     boxes.append((x, y, r, b))
                 else:
                     pending.append(((x, y, r, b), depth+1))
@@ -358,6 +374,26 @@ def assess_collage(image):
         content = luma.point(lambda v: 255 if foreground(v) else 0)
         candidates.add(_split_mask(ImageChops.darker(content, alpha)))
     candidates.discard(None)
+    if not candidates and alpha.getextrema()[0] == 255:
+        # Only infer a coloured background when all four corners agree.
+        corners = [image.getpixel((x, y))[:3] for x in (0, image.width-1)
+                   for y in (0, image.height-1)]
+        color = corners[0]
+        if (max(color) > 20 and min(color) < 235
+                and all(_distance(c, color) <= 10 for c in corners)):
+            # A flat border allows a tight colour match. JPEG chroma can
+            # bleed across edges, but luminance must still agree.
+            level = luma.getpixel((0, 0))
+            flat = image.crop((0, 0, image.width, 1)).getcolors(1)
+            tolerance = 18 if flat else 72
+            mask = luma.point(lambda v: 255 if abs(v-level) > 18 else 0)
+            for band, value in zip('RGB', color):
+                plane = image.getchannel(band).point(
+                    lambda v: 255 if abs(v-value) > tolerance else 0)
+                mask = ImageChops.lighter(mask, plane)
+            proposal = _split_mask(mask)
+            if proposal:
+                candidates.add(proposal)
     if len(candidates) != 1:
         return Assessment(Confidence.HOLD, '직사각형을 구분할 연속된 여백이 부족하거나 경계가 모호합니다.')
     boxes = candidates.pop()

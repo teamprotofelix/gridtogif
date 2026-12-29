@@ -89,3 +89,24 @@ class CollageTests(unittest.TestCase):
             with Image.open(result.result / 'test_animated.gif') as gif:
                 self.assertEqual(gif.size, (40, 50))
                 self.assertEqual(gif.convert('RGB').getpixel((4, 25)), (0, 0, 0))
+
+    def test_coloured_separators_and_weak_edges(self):
+        for color in ('#663399', '#666666', '#40aabb'):
+            result = assess_collage(collage(color))
+            self.assertEqual(result.confidence, Confidence.REVIEW)
+            self.assertEqual(result.grid.boxes, BOXES)
+        image = collage()
+        image.paste('white', (2, 5, 62, 7))
+        image.putpixel((20, 5), (255, 0, 0, 255))
+        self.assertIsNone(assess_collage(image).grid)
+
+    def test_manual_box_limits_and_touching(self):
+        from collage_editor import check_box
+        boxes = [(0, 0, 30, 40)]
+        check_box((60, 40), boxes, (30, 0, 60, 40))
+        check_box((60, 40), boxes, (0, 0, 60, 40), 0)
+        for invalid in [(-1, 1, 20, 30), (30, 0, 61, 30), (29, 0, 60, 40), (40, 1, 40, 4)]:
+            with self.assertRaises(ValueError):
+                check_box((60, 40), boxes, invalid)
+        with self.assertRaises(ValueError):
+            check_box((60, 40), boxes*144, (30, 0, 60, 40))
