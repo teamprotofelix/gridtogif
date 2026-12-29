@@ -385,6 +385,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(second.job.settings.outer, 3)
         with Image.open(first.result) as gif:
             self.assertEqual(gif.size, (8, 8))
+        self.wait_preview()
         with patch('app.GridDialog') as dialog:
             dialog.return_value.restore = True
             app.adjust_btn.invoke()
@@ -417,3 +418,64 @@ class WorkspaceTests(unittest.TestCase):
             success.assert_called_once()
         with Image.open(dest) as gif:
             self.assertEqual(gif.size, app.layout.size)
+
+    def test_inspection_draft_requires_approval(self):
+        from app import GridDialog
+        from worklist import GridOverride
+        app = self.app
+        sheet = Image.new('RGB', (1098, 858), 'white')
+        for n in range(9):
+            x, y = 5 + n % 3 * 364, 5 + n // 3 * 284
+            sheet.paste((40+n*15, 80, 170), (x, y, x+360, y+280))
+        sheet.save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+
+        def inspect(approve):
+            observed = []
+            errors = []
+            deadline = time.monotonic() + 6
+
+            def check(dialog):
+                try:
+                    if dialog.analysis_job is not None:
+                        if time.monotonic() > deadline:
+                            raise TimeoutError('guide analysis')
+                        self.root.after(20, check, dialog)
+                        return
+                    observed.append(tuple(int(v.get()) for v in dialog.values))
+                    self.assertEqual(observed[-1], (5, 4))
+                    self.assertIsNone(first.override)
+                    self.assertEqual(dialog.photo.width(), dialog.canvas.winfo_width())
+                    before = dialog.origin
+                    dialog.move_point(2)
+                    self.assertNotEqual(before, dialog.origin)
+                    dialog.mask.set(False)
+                    dialog.redraw()
+                    if approve:
+                        dialog.ok()
+                    else:
+                        dialog.cancel()
+                except Exception as exc:
+                    errors.append(exc)
+                    dialog.cancel()
+
+            def start():
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+                dialog.suggest_btn.invoke()
+                self.root.after(20, check, dialog)
+
+            self.root.after(100, start)
+            app.adjust_btn.invoke()
+            if errors:
+                raise errors[0]
+            self.assertEqual(observed, [(5, 4)])
+
+        inspect(False)
+        self.assertIsNone(first.override)
+        inspect(True)
+        self.assertEqual(first.override, GridOverride(5, 4))
+        self.assertIsNone(second.override)
+        self.assertEqual(app.request.settings.outer, 5)
+        self.assertEqual(app.request.settings.gutter, 4)

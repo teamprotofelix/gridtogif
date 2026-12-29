@@ -9,7 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
-from gif_grid import save_gif, single_destination
+from gif_grid import grid_layout, save_gif, single_destination
+from guides import boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import Settings, Update, apply_update, explain_failure, run_jobs, snapshot, targets
 from worklist import GridOverride, WorkList, folder_images
@@ -23,29 +24,165 @@ ACCENT = '#69c4f5'
 
 
 class GridDialog(simpledialog.Dialog):
-    def __init__(self, parent, item, common):
+    def __init__(self, parent, item, common, image=None):
         self.item = item
         self.common = common
+        self.image = image
         self.restore = False
+        self.point = 0
+        self.origin = None
+        self.analysis_job = None
         super().__init__(parent, '이 파일만 조정')
 
     def body(self, master):
         self.configure(bg=BG)
         master.configure(bg=BG)
         active = self.item.effective(self.common)
-        ttk.Label(master, text=self.item.path.name, wraplength=360,
-                  foreground=ACCENT).grid(row=0, columnspan=2, sticky='w', pady=6)
+        title = f'{active.rows}×{active.cols}  ·  {self.item.path.name}'
+        ttk.Label(master, text=title, wraplength=620, foreground=ACCENT).pack(anchor='w', pady=5)
+        controls = ttk.Frame(master)
+        controls.pack(fill='x')
         self.inputs = []
-        for row, (name, value) in enumerate([('외곽 (px)', active.outer),
-                                           ('격자 간격 (px)', active.gutter)], 1):
-            ttk.Label(master, text=name).grid(row=row, column=0, sticky='w', pady=4)
-            field = ttk.Spinbox(master, from_=0, to=2000, width=8)
-            field.set(str(value))
-            field.grid(row=row, column=1, sticky='e', padx=(12, 0))
+        self.values = []
+        for name, value in [('외곽 (px)', active.outer), ('격자 간격 (px)', active.gutter)]:
+            ttk.Label(controls, text=name).pack(side='left')
+            var = tk.StringVar(self, str(value))
+            field = ttk.Spinbox(controls, textvariable=var, from_=0, to=2000, width=5)
+            field.pack(side='left', padx=(5, 12))
             self.inputs.append(field)
+            self.values.append(var)
+        if self.image is not None:
+            self.build_view(master, controls)
         text = f'공통값  외곽 {self.common.outer}px · 간격 {self.common.gutter}px'
-        ttk.Label(master, text=text, style='Muted.TLabel').grid(row=3, columnspan=2, pady=6)
+        ttk.Label(master, text=text, style='Muted.TLabel').pack(anchor='w', pady=4)
         return self.inputs[0]
+
+    def build_view(self, master, controls):
+        self.suggest_btn = ttk.Button(controls, text='추천값 미리보기', width=-1,
+                                      command=self.analyze)
+        self.suggest_btn.pack(side='right')
+        self.note = ttk.Label(master, style='Muted.TLabel', wraplength=650)
+        self.note.pack(anchor='w', pady=5)
+        self.note.configure(text='100% · 드래그로 이동 · 붉은 영역은 저장에서 제외됩니다.')
+        self.canvas = tk.Canvas(master, bg=PANEL, highlightthickness=0, cursor='fleur',
+                                width=min(760, self.winfo_screenwidth()-80),
+                                height=max(140, min(380, self.winfo_screenheight()-370,
+                                                    self.parent.winfo_height()-330)))
+        self.canvas.pack(fill='both', expand=True)
+        nav = ttk.Frame(master)
+        nav.pack(fill='x', pady=(6, 0))
+        for label, delta in [('이전 경계', -1), ('다음 경계', 1)]:
+            ttk.Button(nav, text=label, width=-1,
+                       command=lambda step=delta: self.move_point(step)).pack(side='left', padx=2)
+        self.mask = tk.BooleanVar(self, True)
+        ttk.Checkbutton(nav, text='잘림 표시', variable=self.mask,
+                        command=self.redraw).pack(side='left', padx=6)
+        self.position = ttk.Label(nav)
+        self.position.pack(side='right')
+        self.canvas.bind('<Configure>', self.redraw)
+        self.canvas.bind('<ButtonPress-1>', self.begin_drag)
+        self.canvas.bind('<B1-Motion>', self.drag)
+        for var in self.values:
+            var.trace_add('write', self.redraw)
+
+    def draft(self):
+        values = GridOverride(*(int(var.get()) for var in self.values))
+        layout = None
+        if self.image is not None:
+            layout = grid_layout(*self.image.size, self.common.rows, self.common.cols,
+                                 values.outer, values.gutter)
+        return values, layout
+
+    def move_point(self, delta):
+        self.point += delta
+        self.origin = None
+        self.redraw()
+
+    def begin_drag(self, event):
+        self.anchor = (event.x, event.y, self.origin)
+
+    def drag(self, event):
+        x, y, origin = self.anchor
+        if origin:
+            self.origin = (origin[0]+x-event.x, origin[1]+y-event.y)
+            self.redraw()
+
+    def redraw(self, *_):
+        cv = self.canvas
+        cv.delete('all')
+        try:
+            _, layout = self.draft()
+        except ValueError:
+            self.position.configure(text='외곽과 간격을 확인하세요.')
+            return
+        points = boundary_points(layout)
+        self.point %= len(points)
+        width, height = cv.winfo_width(), cv.winfo_height()
+        if min(width, height) <= 1:
+            return
+        self.position.configure(text=f'경계 {self.point+1}/{len(points)} · 셀 {layout.size[0]}×{layout.size[1]}')
+        if self.origin is None:
+            cx, cy = points[self.point]
+            self.origin = (cx-width//2, cy-height//2)
+        x, y = self.origin
+        w, h = min(width, self.image.width), min(height, self.image.height)
+        x = max(0, min(x, self.image.width-w))
+        y = max(0, min(y, self.image.height-h))
+        self.origin = (x, y)
+        tile = viewport(self.image, layout, (x, y, x+w, y+h), self.mask.get())
+        self.photo = ImageTk.PhotoImage(tile, master=self)
+        left, top = (width-w)//2, (height-h)//2
+        cv.create_image(left, top, image=self.photo, anchor='nw')
+        if self.mask.get():
+            for u, v, right, bottom in layout.boxes:
+                cv.create_rectangle(left+u-x, top+v-y, left+right-x, top+bottom-y,
+                                    outline='#60e5ff', dash=(4, 3))
+            cx, cy = points[self.point]
+            px, py = left+cx-x, top+cy-y
+            cv.create_oval(px-8, py-8, px+8, py+8, outline='#ffd15f', width=2)
+
+    def analyze(self):
+        if self.analysis_job is not None:
+            return
+        self.suggest_btn.configure(state='disabled')
+        self.note.configure(text='격자선 확인 중…')
+        before = tuple(var.get() for var in self.values)
+        results = queue.SimpleQueue()
+        image, rows, cols = self.image, self.common.rows, self.common.cols
+
+        def worker():
+            try:
+                results.put((suggest(image, rows, cols), None))
+            except Exception as exc:
+                results.put((None, str(exc) or type(exc).__name__))
+
+        def receive():
+            try:
+                candidate, error = results.get_nowait()
+            except queue.Empty:
+                self.analysis_job = self.after(30, receive)
+                return
+            self.analysis_job = None
+            self.suggest_btn.configure(state='normal')
+            if error:
+                self.note.configure(text=f'분석 실패 · {error}')
+            elif candidate is None:
+                self.note.configure(text='일치하는 격자선이 부족합니다. 수동으로 조정하세요.')
+            elif before != tuple(var.get() for var in self.values):
+                self.note.configure(text='입력값이 바뀌어 추천을 취소했습니다.')
+            else:
+                outer, gap = candidate
+                self.values[0].set(str(outer))
+                self.values[1].set(str(gap))
+                self.note.configure(text=f'추천 외곽 {outer}px · 간격 {gap}px — 확인 후 이 파일에 적용하세요.')
+
+        threading.Thread(target=worker, name='grid-analysis', daemon=True).start()
+        self.analysis_job = self.after(30, receive)
+
+    def destroy(self):
+        if self.analysis_job is not None:
+            self.after_cancel(self.analysis_job)
+        super().destroy()
 
     def buttonbox(self):
         row = ttk.Frame(self, padding=8)
@@ -53,7 +190,7 @@ class GridDialog(simpledialog.Dialog):
         ttk.Button(row, text='공통값으로 복귀', command=self.reset,
                    state='normal' if self.item.override else 'disabled').pack(side='left')
         ttk.Button(row, text='취소', width=-1, command=self.cancel).pack(side='right')
-        ttk.Button(row, text='적용', width=-1, style='Primary.TButton',
+        ttk.Button(row, text='이 파일에 적용', width=-1, style='Primary.TButton',
                    command=self.ok).pack(side='right', padx=6)
         self.bind('<Return>', self.ok)
         self.bind('<Escape>', self.cancel)
@@ -64,9 +201,9 @@ class GridDialog(simpledialog.Dialog):
 
     def validate(self):
         try:
-            self.result = GridOverride(*(int(field.get()) for field in self.inputs))
+            self.result, _ = self.draft()
         except ValueError:
-            messagebox.showerror('보정 오류', '외곽과 간격에 0~2000 사이의 정수를 입력하세요.', parent=self)
+            messagebox.showerror('보정 오류', '행·열에 맞게 외곽과 간격을 0~2000px로 입력하세요.', parent=self)
             return False
         return True
 
@@ -279,7 +416,7 @@ class App:
         for name in ('원본', '재생', '나란히'):
             ttk.Radiobutton(modes, text=name, variable=self.mode, value=name,
                             command=self.show_mode, style='Toolbutton').pack(side='left', padx=2)
-        self.adjust_btn = ttk.Button(modes, text='이 파일만 조정', width=-1,
+        self.adjust_btn = ttk.Button(modes, text='100% · 이 파일만 조정', width=-1,
                                      command=self.adjust_current)
         self.adjust_btn.pack(side='right')
         bottom = ttk.Frame(preview)
@@ -424,7 +561,7 @@ class App:
         except ValueError as exc:
             messagebox.showerror('설정 오류', str(exc))
             return
-        dialog = GridDialog(self.root, item, common)
+        dialog = GridDialog(self.root, item, common, self.image)
         if dialog.restore or dialog.result is not None:
             item.override = None if dialog.restore else dialog.result
             self.render(item)
@@ -533,7 +670,9 @@ class App:
             self.update_controls()
 
     def update_controls(self):
-        self.adjust_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
+        ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
+        self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
+                                  text='100% · 이 파일만 조정' if self.image is not None else '이 파일만 조정')
         total = len(self.work.items)
         checked = len(self.work.checked)
         errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
