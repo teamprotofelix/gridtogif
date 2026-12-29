@@ -1,0 +1,140 @@
+"""Single-file Pillow cache and a latest-request-only worker. No Tk objects."""
+from dataclasses import dataclass, replace
+from pathlib import Path
+from threading import Condition, Thread
+
+from PIL import Image, ImageDraw
+
+from batch import Settings
+from gif_grid import Layout, load_image, make_frame, output_size
+
+
+@dataclass(frozen=True)
+class Request:
+    path: Path
+    settings: Settings
+    source_box: tuple[int, int]
+    frame_box: tuple[int, int]
+
+    def visual_key(self):
+        return replace(self, settings=replace(self.settings, duration=200, infinite=True))
+
+
+@dataclass
+class Preview:
+    original: Image.Image
+    layout: Layout
+    order: list[int]
+    size: tuple[int, int]
+    source: Image.Image
+    coords: list[tuple]
+    frames: list[Image.Image]
+
+
+def fit(size, box):
+    scale = min(1, *(max(1, bound - 12) / side for side, bound in zip(size, box)))
+    return tuple(max(1, round(side * scale)) for side in size)
+
+
+def source_overlay(image, layout, size):
+    base = Image.new('RGBA', size, '#384354')
+    base.alpha_composite(image.resize(size, Image.Resampling.LANCZOS))
+    overlay = Image.new('RGBA', size, (215, 45, 50, 105))
+    draw = ImageDraw.Draw(overlay)
+    sx, sy = size[0] / image.width, size[1] / image.height
+    coords = []
+    for a, b, c, d in layout.boxes:
+        x, y = round(a * sx), round(b * sy)
+        rect = (x, y, max(x, round(c * sx) - 1), max(y, round(d * sy) - 1))
+        draw.rectangle(rect, fill=(0, 0, 0, 0), outline=(255, 255, 255, 230))
+        coords.append(rect)
+    return Image.alpha_composite(base, overlay), coords
+
+
+class PreviewCache:
+    def __init__(self):
+        self.file_key = self.source_key = self.frame_key = None
+        self.frames = {}
+
+    def compute(self, request):
+        path, settings = request.path, request.settings
+        stat = path.stat()
+        identity = (path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        if identity != self.file_key:
+            self.original = load_image(path)
+            self.file_key = identity
+            self.source_key = self.frame_key = None
+            self.frames.clear()
+        layout, order = settings.plan(self.original)
+        size = output_size(layout.size, settings.max_side)
+        source_size = fit(self.original.size, request.source_box)
+        if self.source_key != (layout, source_size):
+            self.source, self.coords = source_overlay(self.original, layout, source_size)
+            self.source_key = (layout, source_size)
+        frame_size = fit(output_size(size, 420), request.frame_box)
+        key = (layout, frame_size, settings.background)
+        if self.frame_key != key:
+            self.frames.clear()
+            self.frame_key = key
+        for i in order:
+            if i not in self.frames:
+                self.frames[i] = make_frame(self.original, layout.boxes[i], frame_size,
+                                            settings.background)
+        return Preview(self.original, layout, order, size, self.source, self.coords,
+                       [self.frames[i] for i in order])
+
+
+class PreviewWorker:
+    """One active computation, one pending request and at most one unread result."""
+    def __init__(self):
+        self.condition = Condition()
+        self.generation = 0
+        self.pending = self.result = None
+        self.cache = PreviewCache()
+        self.closed = False
+        self.thread = Thread(target=self._run, name='preview', daemon=True)
+        self.thread.start()
+
+    def invalidate(self, *, clear=False):
+        with self.condition:
+            self.generation += 1
+            self.pending = self.result = None
+            if clear:
+                # Detach the cache even if the worker is still using it.
+                self.cache = PreviewCache()
+
+    def submit(self, request):
+        with self.condition:
+            if self.closed:
+                return
+            self.invalidate()
+            self.pending = request
+            self.condition.notify()
+
+    def take(self):
+        with self.condition:
+            result, self.result = self.result, None
+            return result
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.invalidate(clear=True)
+            self.condition.notify()
+
+    def _run(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or self.pending is not None)
+                if self.closed:
+                    return
+                generation, request, cache = self.generation, self.pending, self.cache
+                self.pending = None
+            try:
+                result = (cache.compute(request), None)
+            except Exception as exc:
+                result = (None, str(exc) or type(exc).__name__)
+            with self.condition:
+                if generation == self.generation:
+                    self.result = result
+            del cache, result

@@ -4,8 +4,9 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from PIL import Image, ImageDraw, ImageTk
-from gif_grid import load_image, output_size, make_frame, save_gif, single_destination
+from PIL import ImageTk
+from gif_grid import save_gif, single_destination
+from preview import PreviewWorker, Request
 from batch import Settings, convert
 from worklist import WorkList, folder_images
 
@@ -24,6 +25,8 @@ class App:
         root.minsize(850, 610)
         root.configure(bg=BG)
         self.image = self.path = None
+        self.worker = PreviewWorker()
+        self.visual_key = None
         self.work = WorkList()
         self.current = None
         self.layout = None
@@ -48,7 +51,8 @@ class App:
         for v in [*self.vars.values(), self.reverse, self.pingpong, self.trim]:
             v.trace_add('write', self.schedule_refresh)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
-        self.poll_job = self.root.after(80, self.poll)
+        self.root.bind('<Destroy>', self.on_destroy, add=True)
+        self.poll_job = self.root.after(20, self.poll)
 
     def configure_style(self):
         s = ttk.Style(self.root)
@@ -253,6 +257,8 @@ class App:
         self.vars['rows'].set(str(r)); self.vars['cols'].set(str(c))
 
     def schedule_refresh(self,*_):
+        # Discard stale results immediately, including during resize debounce.
+        self.worker.invalidate()
         if self.refresh_job is not None:
             self.root.after_cancel(self.refresh_job)
         self.refresh_job = self.root.after(110,self.refresh)
@@ -364,33 +370,30 @@ class App:
         key = selection[0] if selection else None
         if event and key == self.current:
             return
+        self.worker.invalidate(clear=not key or key != self.current)
         self.current = key
         self.field_error.grid_remove()
         self.cancel_timer()
-        self.image = self.path = self.layout = None
+        self.reset_preview()
+        item = self.work.items.get(key)
+        self.path = item.path if item else None
+        self.show_detail(item)
+        self.update_controls()
+        if not item:
+            self.status.configure(text='이미지를 추가해 주세요.')
+            return
+        self.playing = True
+        self.refresh()
+
+    def reset_preview(self):
+        self.image = self.layout = self.visual_key = None
+        self.source_photo = self.animation_photo = None
         self.preview_frames = []
+        self.order = []
         self.source_canvas.delete('all')
         self.animation_canvas.delete('all')
         self.play_btn.configure(state='disabled')
         self.frame_label.configure(text='—')
-        item = self.work.items.get(key)
-        self.show_detail(item)
-        if not item:
-            self.status.configure(text='이미지를 추가해 주세요.')
-            self.update_controls()
-            return
-        self.path = item.path
-        try:
-            self.image = load_image(self.path)
-        except Exception as exc:
-            item.preview_error = str(exc)
-            self.status.configure(text='미리보기 실패 · 상세 내용은 목록 아래에서 확인하세요.')
-            self.render(item)
-            self.update_controls()
-            return
-        item.size = f'{self.image.width}×{self.image.height}'
-        self.playing = True
-        self.refresh()
 
     def settings(self):
         labels = {'rows': '행', 'cols': '열', 'outer': '외곽', 'gutter': '간격',
@@ -425,69 +428,81 @@ class App:
 
     def refresh(self):
         if self.refresh_job is not None:
-            self.root.after_cancel(self.refresh_job); self.refresh_job=None
+            self.root.after_cancel(self.refresh_job)
+            self.refresh_job = None
         self.cancel_timer()
         self.gutter_spin.configure(state='normal' if self.trim.get() else 'disabled')
-        self.field_error.grid_remove()
-        if self.image is None:
-            try:
-                self.settings()
-            except ValueError as exc:
-                self.field_error.configure(text=str(exc))
-                self.field_error.grid()
-            return
-        item = self.work.items[self.current]
-        item.preview_error = ''
-        self.preview_frames=[]
         try:
             settings = self.settings()
-            self.layout, self.order = settings.plan(self.image)
-            duration, max_side, bg = settings.duration, settings.max_side, settings.background
-            self.preview_duration=duration
-            size=output_size(self.layout.size,max_side)
-            self.draw_source()
-            cw,ch=self.animation_canvas.winfo_width(),self.animation_canvas.winfo_height()
-            preview_size=output_size(size,max(1,min(420,max(cw-12,ch-12))))
-            scale=min(1,max(1,cw-12)/preview_size[0],max(1,ch-12)/preview_size[1])
-            preview_size=tuple(max(1,round(x*scale)) for x in preview_size)
-            unique={i:make_frame(self.image,self.layout.boxes[i],preview_size,bg) for i in set(self.order)}
-            self.preview_frames=[unique[i] for i in self.order]
-            self.index=0
-            self.status.configure(text=f'{self.layout.rows}×{self.layout.cols} · {len(self.order)}프레임 · {size[0]}×{size[1]}px · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS' + (f' · 잔여 {self.layout.remainder[0]}/{self.layout.remainder[1]}px 제외' if any(self.layout.remainder) else ''))
+        except ValueError as exc:
+            self.worker.invalidate()
+            self.preview_failed(str(exc))
+            return
+        if not self.current:
+            self.field_error.grid_remove()
+            return
+        source, frame = self.source_canvas, self.animation_canvas
+        request = Request(self.path, settings, (source.winfo_width(), source.winfo_height()),
+                          (frame.winfo_width(), frame.winfo_height()))
+        self.preview_duration = settings.duration
+        if request.visual_key() == self.visual_key:
+            self.update_playback()
+            return
+        self.request = request
+        self.status.configure(text='미리보기 준비 중…')
+        self.worker.submit(request)
 
-            self.play_btn.configure(state='normal',text='일시정지' if self.playing else '재생')
-            self.show_frame()
-            if self.playing: self.timer=self.root.after(duration,self.tick)
-        except Exception as e:
-            self.layout=None; self.order=[]; self.preview_frames=[]
-            self.status.configure(text=f'설정 확인: {e}')
-            self.source_canvas.delete('all'); self.animation_canvas.delete('all')
-            item.preview_error = str(e)
-            self.field_error.configure(text=str(e))
-            self.field_error.grid()
-            self.play_btn.configure(state='disabled')
-            self.frame_label.configure(text='—')
+    def preview_failed(self, message):
+        self.cancel_timer()
+        self.reset_preview()
+        self.field_error.configure(text=message, wraplength=max(200, self.root.winfo_width()-48))
+        self.field_error.grid()
+        if self.current:
+            item = self.work.items[self.current]
+            item.preview_error = message
+            self.status.configure(text=f'미리보기 오류 · {message}')
+            self.render(item)
+        self.update_controls()
 
+    def apply_preview(self, result, error):
+        if error:
+            self.preview_failed(error)
+            return
+        self.field_error.grid_remove()
+        self.visual_key = self.request.visual_key()
+        self.image, self.layout, self.order = result.original, result.layout, result.order
+        self.output_size = result.size
+        self.preview_frames = result.frames
+        self.index = 0
+        item = self.work.items[self.current]
+        item.preview_error = ''
+        item.size = f'{self.image.width}×{self.image.height}'
+        self.draw_source(result.source, result.coords)
+        self.show_frame()
+        self.update_playback()
         self.render(item)
         self.update_controls()
 
-    def draw_source(self):
-        cv=self.source_canvas
-        w,h=cv.winfo_width(),cv.winfo_height()
-        scale=min(1,max(1,w-12)/self.image.width,max(1,h-12)/self.image.height)
-        size=(max(1,round(self.image.width*scale)),max(1,round(self.image.height*scale)))
-        img=self.image.resize(size,Image.Resampling.LANCZOS)
-        base=Image.new('RGBA',size,'#384354'); base.alpha_composite(img)
-        overlay=Image.new('RGBA',size,(215,45,50,105)); draw=ImageDraw.Draw(overlay)
-        sx,sy=size[0]/self.image.width,size[1]/self.image.height
-        first={i:n+1 for n,i in reversed(list(enumerate(self.order)))}
-        coords=[]
-        for i,(a,b,c,d) in enumerate(self.layout.boxes):
-            rect=(round(a*sx),round(b*sy),max(round(a*sx),round(c*sx)-1),max(round(b*sy),round(d*sy)-1))
-            draw.rectangle(rect,fill=(0,0,0,0)); coords.append(rect)
-        for i,rect in enumerate(coords):
-            draw.rectangle(rect,outline=(255,255,255,230),width=1)
-        self.source_photo=ImageTk.PhotoImage(Image.alpha_composite(base,overlay))
+    def update_playback(self):
+        layout = self.layout
+        duration = self.preview_duration
+        width, height = self.output_size
+        text = (f'{layout.rows}×{layout.cols} · {len(self.order)}프레임 · {width}×{height}px'
+                f' · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS')
+        if any(layout.remainder):
+            text += f' · 잔여 {layout.remainder[0]}/{layout.remainder[1]}px 제외'
+        self.status.configure(text=text)
+        self.play_btn.configure(state='normal', text='일시정지' if self.playing else '재생')
+        self.cancel_timer()
+        if self.playing:
+            self.timer = self.root.after(duration, self.tick)
+
+    def draw_source(self, image, coords):
+        cv = self.source_canvas
+        w, h = cv.winfo_width(), cv.winfo_height()
+        size = image.size
+        first = {i: n+1 for n, i in reversed(list(enumerate(self.order)))}
+        self.source_photo = ImageTk.PhotoImage(image)
         cv.delete('all'); ox=(w-size[0])/2; oy=(h-size[1])/2
         cv.create_image(w/2,h/2,image=self.source_photo)
         for i,(a,b,c,d) in enumerate(coords):
@@ -655,6 +670,12 @@ class App:
         self.update_controls()
 
     def poll(self):
+        result = self.worker.take()
+        if result is not None:
+            try:
+                self.apply_preview(*result)
+            except (tk.TclError, MemoryError) as exc:
+                self.preview_failed(str(exc) or '미리보기 메모리가 부족합니다.')
         try:
             while True:
                 event=self.events.get_nowait()
@@ -673,11 +694,19 @@ class App:
                     if event[0]=='done': messagebox.showinfo('GIF 저장 완료',f'{event[1]}\n\n{event[2][0]}×{event[2][1]}px')
                     else: messagebox.showerror('GIF 저장 실패',event[1])
         except queue.Empty: pass
-        self.poll_job = self.root.after(80, self.poll)
+        self.poll_job = self.root.after(20, self.poll)
+
+    def on_destroy(self, event):
+        if event.widget == self.root:
+            self.worker.close()
 
     def close(self):
         if self.busy:
             messagebox.showinfo('저장 중','GIF 저장이 끝난 뒤 종료해 주세요.'); return
+        self.cancel_timer()
+        if self.refresh_job is not None:
+            self.root.after_cancel(self.refresh_job)
+        self.root.after_cancel(self.poll_job)
         self.root.destroy()
 
 
