@@ -72,6 +72,10 @@ def make_frame(image, box, size, background='white'):
     return bg.convert('RGB')
 
 
+class OutputLimitError(ValueError):
+    """GIF dimensions or pixel budget exceeded."""
+
+
 def validate_output(layout, order, duration, max_side):
     if not order or any(not 0 <= i < len(layout.boxes) for i in order):
         raise ValueError('유효한 프레임이 없습니다.')
@@ -79,7 +83,7 @@ def validate_output(layout, order, duration, max_side):
         raise ValueError('프레임 시간은 20~10000ms, 10ms 단위여야 합니다.')
     size = output_size(layout.size, max_side)
     if max(size) > 65535 or size[0] * size[1] * len(order) > 160_000_000:
-        raise ValueError('프레임이 너무 큽니다. 최대 출력 크기를 줄여 주세요.')
+        raise OutputLimitError('프레임이 너무 큽니다. 최대 출력 크기를 줄여 주세요.')
     return size
 
 
