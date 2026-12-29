@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageDraw, ImageTk
 from gif_grid import load_image, output_size, make_frame, save_gif, single_destination
 from batch import Settings, convert
+from worklist import WorkList, folder_images
 
 BG = '#141a24'
 PANEL = '#202938'
@@ -23,7 +24,8 @@ class App:
         root.minsize(850, 610)
         root.configure(bg=BG)
         self.image = self.path = None
-        self.paths = []
+        self.work = WorkList()
+        self.current = None
         self.layout = None
         self.order = []
         self.preview_frames = []
@@ -41,11 +43,12 @@ class App:
         self.pingpong = tk.BooleanVar(value=False)
         self.trim = tk.BooleanVar(value=True)
         self.configure_style()
+        self.fields = {}
         self.build()
         for v in [*self.vars.values(), self.reverse, self.pingpong, self.trim]:
             v.trace_add('write', self.schedule_refresh)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
-        self.root.after(80, self.poll)
+        self.poll_job = self.root.after(80, self.poll)
 
     def configure_style(self):
         s = ttk.Style(self.root)
@@ -61,6 +64,12 @@ class App:
         s.map('TButton', background=[('active','#34465d')], foreground=[('disabled','#687689')])
         s.configure('Primary.TButton', background='#1474ad', foreground='white', font=('Segoe UI',10,'bold'))
         s.map('Primary.TButton', background=[('active','#218bca'),('disabled','#33475a')])
+        s.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=FG,
+                    rowheight=max(28, round(self.root.winfo_fpixels('1i') * 0.28)))
+        s.map('Treeview', background=[('selected', '#215681')], foreground=[('selected','white')])
+        s.configure('Treeview.Heading', background=BG, foreground=ACCENT)
+        s.configure('Toolbutton', background=PANEL, foreground=FG, padding=(10, 6))
+        s.map('Toolbutton', background=[('selected', '#1474ad'), ('active', '#34465d')])
         for cls in ('TSpinbox','TCombobox'):
             s.configure(cls, fieldbackground=PANEL, background=PANEL, foreground=FG,
                         insertcolor=FG, arrowcolor=FG, bordercolor='#45566b')
@@ -68,12 +77,14 @@ class App:
                   foreground=[('readonly',FG),('disabled',MUTED)])
         s.configure('TCheckbutton', background=BG, foreground=FG, indicatorbackground=PANEL)
         s.map('TCheckbutton', background=[('active',BG)], indicatorbackground=[('selected','#1474ad')])
+        s.map('TSpinbox', bordercolor=[('invalid', '#ff986b')])
         self.root.option_add('*TCombobox*Listbox.background', PANEL)
         self.root.option_add('*TCombobox*Listbox.foreground', FG)
 
-    def spin(self, parent, key, lo, hi, step=1, width=6):
-        return ttk.Spinbox(parent, from_=lo, to=hi, increment=step, width=width,
-                           textvariable=self.vars[key])
+    def spin(self, parent, key, lo, hi, step=1, width=5):
+        self.fields[key] = ttk.Spinbox(
+            parent, from_=lo, to=hi, increment=step, width=width, textvariable=self.vars[key])
+        return self.fields[key]
 
     def combo(self, parent, key, options, width=12):
         return ttk.Combobox(parent, values=options, textvariable=self.vars[key],
@@ -82,27 +93,37 @@ class App:
     def build(self):
         outer = ttk.Frame(self.root, padding=16)
         outer.pack(fill='both', expand=True)
-        ttk.Label(outer,text='Grid to GIF',style='Title.TLabel').pack(anchor='w')
-        ttk.Label(outer,text='같은 형식의 이미지를 여러 장 선택하면 공통 설정으로 각각 GIF를 만듭니다.',style='Muted.TLabel').pack(anchor='w',pady=(0,10))
-        top = ttk.Frame(outer); top.pack(fill='x',pady=(0,10))
-        self.open_btn = ttk.Button(top, text='이미지 선택…', command=self.open_image)
-        self.open_btn.pack(side='left')
-        self.picker = ttk.Combobox(top, state='disabled', width=20)
-        self.picker.pack(side='left', padx=6, fill='x', expand=True)
-        self.picker.bind('<<ComboboxSelected>>', self.preview_selected)
-        self.remove_btn = ttk.Button(top, text='목록에서 제외', command=self.remove, state='disabled')
-        self.remove_btn.pack(side='left', padx=(0, 6))
-        self.path_label = ttk.Label(top, text='JPG · PNG · WEBP · BMP', style='Muted.TLabel')
-        self.path_label.pack(side='left', padx=(0, 10))
-        self.save_btn = ttk.Button(top,text='GIF 저장…',style='Primary.TButton',command=self.save,state='disabled')
+        top = ttk.Frame(outer)
+        top.pack(fill='x', pady=(0, 8))
+        self.actions = []
+        for title, command in [('이미지 추가', self.open_image), ('폴더 추가', self.open_folder),
+                               ('선택 제외', self.remove), ('목록 비우기', self.clear)]:
+            button = ttk.Button(top, text=title, command=command, width=-1)
+            button.pack(side='left', padx=(0, 6))
+            self.actions.append(button)
+        self.options_btn = ttk.Button(top, text='설정 접기', command=self.toggle_settings, width=-1)
+        self.options_btn.pack(side='right')
+        self.notice = ttk.Label(top, style='Muted.TLabel')
+        self.notice.pack(side='left', padx=4)
+
+        footer = ttk.Frame(outer)
+        footer.pack(side='bottom', fill='x', pady=(8, 0))
+        self.save_btn = ttk.Button(footer, style='Primary.TButton', command=self.save)
         self.save_btn.pack(side='right')
-        opts = ttk.Frame(outer); opts.pack(fill='x')
-        opts.columnconfigure(0,weight=1); opts.columnconfigure(1,weight=1)
-        grid = ttk.LabelFrame(opts,text='01  분할 설정',padding=10); grid.grid(row=0,column=0,sticky='nsew',padx=(0,6))
-        anim = ttk.LabelFrame(opts,text='02  GIF 설정',padding=10); anim.grid(row=0,column=1,sticky='nsew',padx=(6,0))
+        self.count = ttk.Label(footer)
+        self.count.pack(side='left')
+        self.status = ttk.Label(footer, style='Muted.TLabel', width=1)
+        self.status.pack(side='left', fill='x', expand=True, padx=10)
+
+        opts = self.options = ttk.Frame(outer)
+        opts.pack(fill='x', pady=(0, 8))
+        opts.columnconfigure(0, weight=1, uniform='settings')
+        opts.columnconfigure(1, weight=1, uniform='settings')
+        grid = self.grid_opts = ttk.LabelFrame(opts, text='분할 설정', padding=6)
+        anim = self.anim_opts = ttk.LabelFrame(opts, text='GIF 설정', padding=6)
         line = ttk.Frame(grid); line.pack(fill='x')
         for r,c in [(2,2),(3,3),(4,4),(2,3),(3,4)]:
-            ttk.Button(line,text=f'{r}×{c}',command=lambda r=r,c=c:self.preset(r,c)).pack(side='left',padx=(0,4))
+            ttk.Button(line,width=-1,text=f'{r}×{c}',command=lambda r=r,c=c:self.preset(r,c)).pack(side='left',padx=(0,4))
         line = ttk.Frame(grid); line.pack(fill='x',pady=6)
         ttk.Label(line,text='행').pack(side='left'); self.spin(line,'rows',1,12).pack(side='left',padx=(5,14))
         ttk.Label(line,text='열').pack(side='left'); self.spin(line,'cols',1,12).pack(side='left',padx=5)
@@ -119,29 +140,114 @@ class App:
         ttk.Checkbutton(line,text='역순',variable=self.reverse).pack(side='left')
         ttk.Checkbutton(line,text='왕복',variable=self.pingpong).pack(side='left',padx=6)
         line = ttk.Frame(anim); line.pack(fill='x',pady=(0,6))
-        ttk.Label(line,text='프레임 수').pack(side='left'); self.spin(line,'limit',0,144).pack(side='left',padx=(5,5))
-        ttk.Label(line,text='0=전체',style='Muted.TLabel').pack(side='left')
-        ttk.Label(line,text='최대 변(px)').pack(side='left',padx=(10,0)); self.spin(line,'max_side',0,8192,64).pack(side='left',padx=5)
+        ttk.Label(line,text='프레임 수').pack(side='left'); self.spin(line,'limit',0,144,width=3).pack(side='left',padx=(5,5))
+        ttk.Label(line,text='최대 변').pack(side='left',padx=(10,0)); self.spin(line,'max_side',0,8192,64).pack(side='left',padx=5)
         line = ttk.Frame(anim); line.pack(fill='x')
-        ttk.Label(line,text='0=원본 크기 · 투명 영역 배경',style='Muted.TLabel').pack(side='left',padx=(0,8))
+        ttk.Label(line,text='0=전체·원본 / 배경',style='Muted.TLabel').pack(side='left',padx=(0,8))
         self.combo(line,'background',['흰색','검정색'],7).pack(side='left')
-        self.status = ttk.Label(outer,text='이미지를 선택해 주세요.',style='Muted.TLabel')
-        self.status.pack(anchor='w',pady=8)
-        view = ttk.Frame(outer); view.pack(fill='both',expand=True)
-        view.columnconfigure(0,weight=1,uniform='preview'); view.columnconfigure(1,weight=1,uniform='preview'); view.rowconfigure(0,weight=1)
-        left = ttk.LabelFrame(view,text='03  원본 · 분할 순서',padding=6); left.grid(row=0,column=0,sticky='nsew',padx=(0,6))
-        right = ttk.LabelFrame(view,text='04  GIF 재생 미리보기',padding=6); right.grid(row=0,column=1,sticky='nsew',padx=(6,0))
-        self.source_canvas = tk.Canvas(left,bg=PANEL,highlightthickness=0,width=1,height=1)
-        self.source_canvas.pack(fill='both',expand=True)
-        self.animation_canvas = tk.Canvas(right,bg=PANEL,highlightthickness=0,width=1,height=1)
-        self.animation_canvas.pack(fill='both',expand=True)
-        for cv in (self.source_canvas,self.animation_canvas):
-            cv.bind('<Configure>',self.schedule_refresh)
-        bottom = ttk.Frame(right); bottom.pack(fill='x',pady=(6,0))
-        self.play_btn = ttk.Button(bottom,text='일시정지',command=self.toggle,state='disabled'); self.play_btn.pack(side='left')
-        ttk.Button(bottom,text='처음부터',command=self.restart).pack(side='left',padx=5)
-        self.frame_label=ttk.Label(bottom,text='—',style='Muted.TLabel'); self.frame_label.pack(side='right')
-        ttk.Label(outer,text='붉은 부분은 제외 영역 · 숫자는 첫 재생 순서 · GIF는 256색 제한이 있습니다.',style='Muted.TLabel').pack(anchor='w',pady=(8,0))
+        self.field_error = ttk.Label(opts, foreground='#ffb995')
+        self.field_error.grid(row=1, column=0, columnspan=2, sticky='w')
+        self.field_error.grid_remove()
+        view = self.workspace = ttk.Frame(outer)
+        view.pack(fill='both', expand=True)
+        side = ttk.Frame(view)
+        side.pack(side='left', fill='both', padx=(0, 10))
+        tools = ttk.Frame(side)
+        tools.pack(fill='x', pady=(0, 6))
+        ttk.Label(tools, text='작업 목록', foreground=ACCENT).pack(side='left')
+        for text, checked in [('전체 해제', False), ('전체 체크', True)]:
+            ttk.Button(tools, text=text, width=-1, command=lambda v=checked: self.check_all(v)
+                       ).pack(side='right', padx=2)
+        details = ttk.Frame(side)
+        details.pack(side='bottom', fill='x', pady=(6, 0))
+        self.detail = tk.Text(details, height=3, width=1, wrap='char', bg=PANEL, fg=FG,
+                              relief='flat', padx=6, pady=4, state='disabled', font=('Segoe UI', 10))
+        detail_scroll = ttk.Scrollbar(details, command=self.detail.yview)
+        detail_scroll.pack(side='right', fill='y')
+        self.detail.configure(yscrollcommand=detail_scroll.set)
+        self.detail.pack(fill='x', expand=True)
+        self.tree = ttk.Treeview(side, columns=('check','file','state','size'),
+                                 show='headings', selectmode='browse', height=4)
+        for key, title, width in [('check','✓',36), ('file','파일명',142),
+                                  ('state','상태',72), ('size','원본 크기',94)]:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=width, anchor='w' if key == 'file' else 'center')
+        scroll = ttk.Scrollbar(side, command=self.tree.yview)
+        scroll.pack(side='right', fill='y')
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<<TreeviewSelect>>', self.preview_selected)
+        self.tree.bind('<Button-1>', self.click_check)
+        self.tree.bind('<space>', self.toggle_check)
+
+        preview = ttk.Frame(view)
+        preview.pack(fill='both', expand=True)
+        modes = ttk.Frame(preview)
+        modes.pack(fill='x', pady=(0, 6))
+        self.mode = tk.StringVar(value='나란히')
+        for name in ('원본', '재생', '나란히'):
+            ttk.Radiobutton(modes, text=name, variable=self.mode, value=name,
+                            command=self.show_mode, style='Toolbutton').pack(side='left', padx=2)
+        bottom = ttk.Frame(preview)
+        bottom.pack(side='bottom', fill='x', pady=(6, 0))
+        for title, command in [('이전', lambda: self.step(-1)), ('일시정지', self.toggle),
+                               ('다음', lambda: self.step(1)), ('처음', self.restart)]:
+            button = ttk.Button(bottom, text=title, command=command, width=-1)
+            button.pack(side='left', padx=(0, 3))
+            if title == '일시정지':
+                self.play_btn = button
+        self.frame_label = ttk.Label(bottom, text='—', style='Muted.TLabel')
+        self.frame_label.pack(side='right')
+        panels = ttk.Frame(preview)
+        panels.pack(fill='both', expand=True)
+        panels.rowconfigure(0, weight=1)
+        self.source_canvas = tk.Canvas(panels, bg=PANEL, highlightthickness=0, width=1, height=1)
+        self.animation_canvas = tk.Canvas(panels, bg=PANEL, highlightthickness=0, width=1, height=1)
+        for cv in (self.source_canvas, self.animation_canvas):
+            cv.bind('<Configure>', self.schedule_refresh)
+        self.compact = None
+        self.root.bind('<Configure>', self.resize)
+        self.update_list()
+
+    def resize(self, event):
+        if event.widget != self.root:
+            return
+        compact = event.width < 1000 or event.height < 680 or self.root.winfo_fpixels('1i') > 115
+        if compact == self.compact:
+            return
+        self.compact = compact
+        self.mode.set('재생' if compact else '나란히')
+        self.show_mode()
+        self.grid_opts.grid(row=0, column=0, sticky='nsew', padx=(0, 3))
+        self.anim_opts.grid(row=0, column=1, sticky='nsew', padx=(3, 0))
+        if compact == bool(self.options.winfo_manager()):
+            self.toggle_settings()
+
+    def toggle_settings(self):
+        if self.options.winfo_manager():
+            self.options.pack_forget()
+            self.options_btn.configure(text='설정 열기')
+        else:
+            self.options.pack(before=self.workspace, fill='x', pady=(0, 8))
+            self.options_btn.configure(text='설정 접기')
+
+    def show_mode(self):
+        for col, (name, cv) in enumerate([('원본', self.source_canvas), ('재생', self.animation_canvas)]):
+            visible = self.mode.get() in (name, '나란히')
+            cv.master.columnconfigure(col, weight=int(visible), uniform='preview' if visible else '')
+            if visible:
+                cv.grid(row=0, column=col, sticky='nsew', padx=2)
+            else:
+                cv.grid_remove()
+        self.schedule_refresh()
+
+    def step(self, delta):
+        if self.preview_frames:
+            self.cancel_timer()
+            self.playing = False
+            self.play_btn.configure(text='재생')
+            self.index = (self.index + delta) % len(self.preview_frames)
+            self.show_frame()
 
     def preset(self,r,c):
         self.vars['rows'].set(str(r)); self.vars['cols'].set(str(c))
@@ -156,67 +262,158 @@ class App:
             title='같은 격자의 이미지를 선택하세요 (Ctrl 또는 Shift로 여러 장 선택)',
             filetypes=[('이미지', '*.jpg *.jpeg *.png *.webp *.bmp'), ('모든 파일', '*.*')])
         if files:
-            self.paths = list(dict.fromkeys(map(Path, files)))
-            self.update_list(0)
+            self.add_files(files)
+
+    def open_folder(self):
+        folder = filedialog.askdirectory(title='바로 아래 이미지를 추가할 폴더 선택')
+        if folder:
+            try:
+                self.add_files(folder_images(folder))
+            except OSError as exc:
+                messagebox.showerror('폴더 읽기 실패', str(exc))
+
+    def add_files(self, files):
+        if self.busy:
+            return
+        try:
+            added, skipped = self.work.add(files)
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror('경로 확인 실패', str(exc))
+            return
+        self.notice.configure(text=f'추가 {added} · 중복 {skipped}')
+        if added:
+            self.update_list(self.current)
 
     def remove(self):
-        index = self.picker.current()
-        if index >= 0:
-            self.paths.pop(index)
-            self.update_list(min(index, len(self.paths) - 1))
+        if not self.busy and self.current:
+            key = self.tree.next(self.current) or self.tree.prev(self.current)
+            del self.work.items[self.current]
+            self.update_list(key)
 
-    def update_list(self, index):
-        count = len(self.paths)
-        self.picker.configure(values=[f'{i}/{count}   {p.name}' for i, p in enumerate(self.paths, 1)],
-                              state='readonly' if count else 'disabled')
-        self.remove_btn.configure(state='normal' if count else 'disabled')
-        self.save_btn.configure(text=f'{count}장 일괄 저장…' if count > 1 else 'GIF 저장…')
-        if count:
-            self.picker.current(index)
-        else:
-            self.picker.set('')
+    def clear(self):
+        if not self.busy:
+            self.work.items.clear()
+            self.notice.configure(text='')
+            self.update_list()
+
+    def update_list(self, key=None):
+        self.tree.delete(*self.tree.get_children())
+        for item in self.work.items.values():
+            self.tree.insert('', 'end', iid=item.id)
+            self.render(item)
+        key = key or next(iter(self.work.items), None)
+        if key:
+            self.tree.selection_set(key)
+            self.tree.focus(key)
+            self.tree.see(key)
         self.preview_selected()
+        self.update_controls()
+
+    def render(self, item):
+        state = '오류' if item.preview_error else item.state
+        icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○'}.get(state, '…')
+        self.tree.item(item.id, values=('☑' if item.checked else '☐', self.work.label(item),
+                                        f'{icon} {state}', item.size))
+        if item.id == self.current:
+            self.show_detail(item)
+
+    def show_detail(self, item):
+        lines = [str(item.path), item.preview_error, item.error,
+                 str(item.result) if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
+        self.detail.configure(state='normal')
+        self.detail.delete('1.0', 'end')
+        self.detail.insert('1.0', '\n'.join(filter(None, lines)))
+        self.detail.configure(state='disabled')
+
+    def click_check(self, event):
+        key = self.tree.identify_row(event.y)
+        if key and self.tree.identify_column(event.x) == '#1':
+            return self.toggle_check(key=key)
+
+    def toggle_check(self, event=None, key=None):
+        item = self.work.items.get(key or self.tree.focus())
+        if item and not self.busy:
+            item.checked = not item.checked
+            self.render(item)
+            self.update_controls()
+        return 'break'
+
+    def check_all(self, value):
+        if not self.busy:
+            for item in self.work.items.values():
+                item.checked = value
+                self.render(item)
+            self.update_controls()
+
+    def update_controls(self):
+        total = len(self.work.items)
+        checked = len(self.work.checked)
+        errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
+        self.count.configure(text=f'선택 {checked}/{total}장 · 오류 {errors}장')
+        for index, button in enumerate(self.actions):
+            button.configure(state='disabled' if self.busy or (index >= 2 and not total) else 'normal')
+        if self.busy:
+            self.save_btn.configure(state='disabled')
+            return
+        enabled = checked and (total > 1 or self.layout)
+        self.save_btn.configure(text=f'선택 {checked}장 저장…' if total > 1 else 'GIF 저장…',
+                                state='normal' if enabled else 'disabled')
 
     def preview_selected(self, event=None):
+        selection = self.tree.selection()
+        key = selection[0] if selection else None
+        if event and key == self.current:
+            return
+        self.current = key
+        self.field_error.grid_remove()
         self.cancel_timer()
         self.image = self.path = self.layout = None
         self.preview_frames = []
         self.source_canvas.delete('all')
         self.animation_canvas.delete('all')
         self.play_btn.configure(state='disabled')
-        self.save_btn.configure(state='disabled')
         self.frame_label.configure(text='—')
-        self.path_label.configure(text='')
-        if not self.paths:
-            self.status.configure(text='이미지를 선택해 주세요.')
+        item = self.work.items.get(key)
+        self.show_detail(item)
+        if not item:
+            self.status.configure(text='이미지를 추가해 주세요.')
+            self.update_controls()
             return
-        self.path = self.paths[self.picker.current()]
+        self.path = item.path
         try:
             self.image = load_image(self.path)
         except Exception as exc:
-            self.status.configure(text=f'미리보기 실패 · {exc}'[:100])
-            if len(self.paths) > 1:
-                self.save_btn.configure(state='normal')
+            item.preview_error = str(exc)
+            self.status.configure(text='미리보기 실패 · 상세 내용은 목록 아래에서 확인하세요.')
+            self.render(item)
+            self.update_controls()
             return
-        self.path_label.configure(text=f'{self.image.width}×{self.image.height}px')
+        item.size = f'{self.image.width}×{self.image.height}'
         self.playing = True
         self.refresh()
 
     def settings(self):
-        try:
-            v={k:int(self.vars[k].get()) for k in ('rows','cols','outer','gutter','duration','limit','max_side')}
-        except ValueError:
-            raise ValueError('숫자 설정을 확인해 주세요.') from None
-        if not 20<=v['duration']<=10000 or v['duration']%10:
-            raise ValueError('프레임 시간은 20~10000ms, 10ms 단위입니다.')
-        if not 0<=v['limit']<=144 or not 0<=v['max_side']<=8192:
-            raise ValueError('프레임 수 또는 최대 크기를 확인하세요.')
-        if not self.trim.get():
-            v['gutter'] = 0
-        if not (1 <= v['rows'] <= 12 and 1 <= v['cols'] <= 12 and
-                0 <= v['outer'] <= 2000 and 0 <= v['gutter'] <= 2000 and
-                v['limit'] <= v['rows'] * v['cols']):
-            raise ValueError('행·열, 테두리, 간격 및 프레임 수를 확인하세요.')
+        labels = {'rows': '행', 'cols': '열', 'outer': '외곽', 'gutter': '간격',
+                  'duration': '프레임 시간', 'limit': '프레임 수', 'max_side': '최대 변'}
+        v = {}
+        for field in self.fields.values():
+            field.state(['!invalid'])
+        for key in labels:
+            field = self.fields[key]
+            if key == 'gutter' and not self.trim.get():
+                v[key] = 0
+                continue
+            low, high = int(field['from']), int(field['to'])
+            if key == 'limit':
+                high = v['rows'] * v['cols']
+            try:
+                v[key] = int(self.vars[key].get())
+                if not low <= v[key] <= high or (key == 'duration' and v[key] % 10):
+                    raise ValueError
+            except ValueError:
+                field.state(['invalid'])
+                unit = 'ms (10ms 단위)' if key == 'duration' else ''
+                raise ValueError(f'{labels[key]} 입력 범위는 {low}~{high}{unit}입니다.') from None
         return Settings(**v, column_first=self.vars['direction'].get() == '세로 우선',
                         reverse=self.reverse.get(), pingpong=self.pingpong.get(),
                         infinite=self.vars['loop'].get() == '무한 반복',
@@ -231,7 +428,16 @@ class App:
             self.root.after_cancel(self.refresh_job); self.refresh_job=None
         self.cancel_timer()
         self.gutter_spin.configure(state='normal' if self.trim.get() else 'disabled')
-        if self.image is None: return
+        self.field_error.grid_remove()
+        if self.image is None:
+            try:
+                self.settings()
+            except ValueError as exc:
+                self.field_error.configure(text=str(exc))
+                self.field_error.grid()
+            return
+        item = self.work.items[self.current]
+        item.preview_error = ''
         self.preview_frames=[]
         try:
             settings = self.settings()
@@ -248,7 +454,7 @@ class App:
             self.preview_frames=[unique[i] for i in self.order]
             self.index=0
             self.status.configure(text=f'{self.layout.rows}×{self.layout.cols} · {len(self.order)}프레임 · {size[0]}×{size[1]}px · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS' + (f' · 잔여 {self.layout.remainder[0]}/{self.layout.remainder[1]}px 제외' if any(self.layout.remainder) else ''))
-            self.save_btn.configure(state='disabled' if self.busy else 'normal')
+
             self.play_btn.configure(state='normal',text='일시정지' if self.playing else '재생')
             self.show_frame()
             if self.playing: self.timer=self.root.after(duration,self.tick)
@@ -256,9 +462,14 @@ class App:
             self.layout=None; self.order=[]; self.preview_frames=[]
             self.status.configure(text=f'설정 확인: {e}')
             self.source_canvas.delete('all'); self.animation_canvas.delete('all')
-            self.save_btn.configure(state='normal' if len(self.paths)>1 and not self.busy else 'disabled')
+            item.preview_error = str(e)
+            self.field_error.configure(text=str(e))
+            self.field_error.grid()
             self.play_btn.configure(state='disabled')
             self.frame_label.configure(text='—')
+
+        self.render(item)
+        self.update_controls()
 
     def draw_source(self):
         cv=self.source_canvas
@@ -315,11 +526,11 @@ class App:
         self.timer=self.root.after(self.preview_duration,self.tick)
 
     def save(self):
-        if self.busy or not self.paths:
+        if self.busy or not self.work.checked:
             return
         try:
             settings = self.settings()
-            if len(self.paths) > 1:
+            if len(self.work.items) > 1:
                 self.save_batch(settings)
                 return
             if self.image is None:
@@ -343,9 +554,9 @@ class App:
             return
         if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{dest}\n기존 파일을 교체할까요?'):
             return
-        self.picker.configure(state='disabled')
-        self.remove_btn.configure(state='disabled')
-        self.busy=True; self.save_btn.configure(state='disabled'); self.open_btn.configure(state='disabled')
+        self.single_item = self.work.checked[0]
+        self.busy = True
+        self.update_controls()
         self.save_btn.configure(text='GIF 제작 중…')
         image=self.image
         def worker():
@@ -358,12 +569,14 @@ class App:
         threading.Thread(target=worker,daemon=True).start()
 
     def save_batch(self, settings):
-        folder = filedialog.askdirectory(title='GIF를 저장할 폴더 선택', initialdir=self.paths[0].parent)
+        folder = filedialog.askdirectory(title='GIF를 저장할 폴더 선택', initialdir=self.work.checked[0].path.parent)
         if not folder:
             return
-        paths = tuple(self.paths)
+        self.batch_items = self.work.checked
+        self.folder = Path(folder)
+        paths = tuple(item.path for item in self.batch_items)
         self.busy = True
-        self.save_btn.configure(state='disabled')
+        self.update_controls()
         self.stop = threading.Event()
         self.success = self.failed = 0
         dialog = self.dialog = tk.Toplevel(self.root)
@@ -379,9 +592,6 @@ class App:
         table.pack(fill='both', expand=True)
         tree = self.results = ttk.Treeview(table, columns=('src','state','detail'),
                                            show='headings', height=12)
-        style = ttk.Style()
-        style.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=FG, rowheight=28)
-        style.configure('Treeview.Heading', background=BG, foreground=ACCENT)
         for key, title, width in [('src','원본',220), ('state','진행 상태',130), ('detail','저장 이름 / 실패 사유',350)]:
             tree.heading(key, text=title)
             tree.column(key, width=width)
@@ -389,8 +599,8 @@ class App:
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
         tree.pack(fill='both', expand=True)
-        for i, path in enumerate(paths):
-            tree.insert('', 'end', iid=str(i), values=(path.name, '대기', ''))
+        for i, item in enumerate(self.batch_items):
+            tree.insert('', 'end', iid=str(i), values=(self.work.label(item), '대기', ''))
         ttk.Label(dialog, text=folder, wraplength=680, style='Muted.TLabel').pack(anchor='w', pady=8)
         self.action = ttk.Button(dialog, text='현재 파일 완료 후 중지', command=self.stop_batch)
         self.action.pack(anchor='e')
@@ -415,12 +625,20 @@ class App:
     def batch_event(self, event):
         if event[0] == 'batch':
             _, index, state, detail = event
-            self.results.item(str(index), values=(self.paths[index].name, state, detail))
+            item = self.batch_items[index]
+            if state in ('완료', '실패'):
+                item.state = state
+                if state == '완료':
+                    item.preview_error = ''
+                item.error = detail if state == '실패' else ''
+                item.result = self.folder / detail if state == '완료' else None
+                self.render(item)
+            self.results.item(str(index), values=(self.work.label(item), state, detail))
             self.results.see(str(index))
             self.success += state == '완료'
             self.failed += state == '실패'
         done = self.success + self.failed
-        total = len(self.paths)
+        total = len(self.batch_items)
         self.bar.configure(value=done)
         text = f'{done} / {total}장 처리   ·   성공 {self.success}   ·   실패 {self.failed}'
         if event[0] == 'finished':
@@ -434,7 +652,7 @@ class App:
     def finish_batch(self):
         self.dialog.destroy()
         self.busy = False
-        self.save_btn.configure(state='normal')
+        self.update_controls()
 
     def poll(self):
         try:
@@ -445,13 +663,17 @@ class App:
                     continue
                 if event[0]=='progress': self.save_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
                 else:
-                    self.picker.configure(state='readonly')
-                    self.remove_btn.configure(state='normal')
-                    self.busy=False; self.save_btn.configure(text='GIF 저장…',state='normal' if self.layout else 'disabled'); self.open_btn.configure(state='normal')
+                    self.busy = False
+                    item = self.single_item
+                    item.state = '완료' if event[0] == 'done' else '실패'
+                    item.result = event[1] if event[0] == 'done' else None
+                    item.error = '' if item.result else event[1]
+                    self.render(item)
+                    self.update_controls()
                     if event[0]=='done': messagebox.showinfo('GIF 저장 완료',f'{event[1]}\n\n{event[2][0]}×{event[2][1]}px')
                     else: messagebox.showerror('GIF 저장 실패',event[1])
         except queue.Empty: pass
-        self.root.after(80,self.poll)
+        self.poll_job = self.root.after(80, self.poll)
 
     def close(self):
         if self.busy:
