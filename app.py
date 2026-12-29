@@ -9,8 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
-from gif_grid import grid_layout, save_gif, single_destination
-from guides import Confidence, assess_grid, boundary_points, suggest, viewport
+from gif_grid import Collage, grid_layout, save_gif, single_destination
+from guides import Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, explain_failure, process,
                    recovery_jobs, run_jobs, snapshot, targets)
@@ -55,6 +55,9 @@ class GridDialog(simpledialog.Dialog):
             self.auto_btn = ttk.Button(grid, text='행·열 자동 인식', width=-1,
                                        command=lambda: self.analyze(auto=True))
             self.auto_btn.pack(side='right')
+            self.collage_btn = ttk.Button(grid, text='콜라주 인식', width=-1,
+                                          command=lambda: self.analyze(auto=True, collage=True))
+            self.collage_btn.pack(side='right', padx=4)
         controls = ttk.Frame(master)
         controls.pack(fill='x')
         self.inputs = []
@@ -141,12 +144,16 @@ class GridDialog(simpledialog.Dialog):
 
     def use_uniform(self):
         self.measured = None
+        self.show_dimensions()
         self.sync_measurement()
         if self.image is not None:
             self.edit_draft()
             self.note.configure(text='모든 경계에 균일한 외곽과 간격을 적용합니다.')
 
     def show_dimensions(self):
+        if isinstance(self.measured, Collage):
+            self.grid_label.configure(text=f'콜라주 · {len(self.measured.boxes)}장')
+            return
         rows, cols = self.dimensions or (self.common.rows, self.common.cols)
         scope = '개별' if self.dimensions else '공통'
         self.grid_label.configure(text=f'{scope} 배열 · {rows}행 × {cols}열 · {rows*cols}칸')
@@ -190,7 +197,8 @@ class GridDialog(simpledialog.Dialog):
         width, height = cv.winfo_width(), cv.winfo_height()
         if min(width, height) <= 1:
             return
-        self.position.configure(text=f'경계 {self.point+1}/{len(points)} · 셀 {layout.size[0]}×{layout.size[1]}')
+        label = '캔버스' if layout.irregular else '셀'
+        self.position.configure(text=f'경계 {self.point+1}/{len(points)} · {label} {layout.size[0]}×{layout.size[1]}')
         if self.origin is None:
             cx, cy = points[self.point]
             self.origin = (cx-width//2, cy-height//2)
@@ -211,12 +219,13 @@ class GridDialog(simpledialog.Dialog):
             px, py = left+cx-x, top+cy-y
             cv.create_oval(px-8, py-8, px+8, py+8, outline='#ffd15f', width=2)
 
-    def analyze(self, auto=False):
+    def analyze(self, auto=False, collage=False):
         if self.analysis_job is not None:
             return
         self.apply_btn.configure(state='disabled')
         self.uniform_btn.configure(state='disabled')
         self.auto_btn.configure(state='disabled')
+        self.collage_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
         self.note.configure(text='격자선 확인 중…')
         before = tuple(var.get() for var in self.values)
@@ -226,7 +235,10 @@ class GridDialog(simpledialog.Dialog):
 
         def worker():
             try:
-                candidate = assess_grid(image) if auto else suggest(image, rows, cols)
+                if collage:
+                    candidate = assess_collage(image)
+                else:
+                    candidate = assess_grid(image) if auto else suggest(image, rows, cols)
                 results.put((candidate, None))
             except Exception as exc:
                 results.put((None, str(exc) or type(exc).__name__))
@@ -241,6 +253,7 @@ class GridDialog(simpledialog.Dialog):
             held = self.assessment and self.assessment.confidence is Confidence.HOLD
             self.apply_btn.configure(state='disabled' if held else 'normal')
             self.auto_btn.configure(state='normal')
+            self.collage_btn.configure(state='normal')
             self.uniform_btn.configure(state='normal')
             self.sync_measurement()
             if error:
@@ -256,12 +269,21 @@ class GridDialog(simpledialog.Dialog):
                     if candidate is None:
                         self.show_assessment(result)
                         return
-                    self.dimensions = candidate.dimensions
-                    self.show_dimensions()
                     self.point = 0
                     self.origin = None
+                    if isinstance(candidate, Collage):
+                        self.dimensions = None
+                        self.measured = candidate
+                        for var in self.values:
+                            var.set('0')
+                        self.show_dimensions()
+                        self.sync_measurement()
+                        self.show_assessment(result)
+                        return
+                    self.dimensions = candidate.dimensions
                     margins = candidate.uniform()
                     self.measured = None if margins else candidate
+                    self.show_dimensions()
                     if self.measured:
                         # Provide valid starting values if the user switches
                         # back to uniform controls after an automatic scan.
@@ -308,8 +330,8 @@ class GridDialog(simpledialog.Dialog):
         if self.analysis_job is not None or self.apply_btn.instate(['disabled']):
             return False
         try:
-            values, _ = self.draft()
-            if self.dimensions and self.common.limit > values.rows * values.cols:
+            values, layout = self.draft()
+            if (self.dimensions or isinstance(self.measured, Collage)) and layout and self.common.limit > len(layout.boxes):
                 messagebox.showerror('프레임 수 오류', '공통 프레임 수를 줄이거나 0으로 설정하세요.', parent=self)
                 return False
             if self.assessment and self.assessment.confidence is Confidence.REVIEW:
@@ -914,7 +936,9 @@ class App:
                 continue
             low, high = int(field['from']), int(field['to'])
             if key == 'limit' and not automatic:
-                high = v['rows'] * v['cols']
+                high = max([v['rows'] * v['cols']] + [
+                    len(item.override.measured.boxes) for item in self.work.items.values()
+                    if item.override and isinstance(item.override.measured, Collage)])
             try:
                 v[key] = int(self.vars[key].get())
                 if not low <= v[key] <= high or (key == 'duration' and v[key] % 10):
@@ -998,10 +1022,15 @@ class App:
         layout = self.layout
         duration = self.preview_duration
         width, height = self.output_size
-        text = (f'{layout.rows}×{layout.cols} · {len(self.order)}프레임 · {width}×{height}px'
-                f' · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS')
+        label = '콜라주' if layout.irregular else f'{layout.rows}×{layout.cols}'
+        size = f'{width}×{height}px'
         if self.request.settings.output == 'photos':
-            text = f'{layout.rows}×{layout.cols} · 사진 {len(self.order)}장 · {width}×{height}px'
+            if layout.irregular:
+                size = '각 영역 원본 크기'
+            text = f'{label} · 사진 {len(self.order)}장 · {size}'
+        else:
+            text = (f'{label} · {len(self.order)}프레임 · {size}'
+                    f' · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS')
         if any(layout.remainder):
             text += f' · 잔여 {layout.remainder[0]}/{layout.remainder[1]}px 제외'
         self.status.configure(text=text)

@@ -2,13 +2,16 @@
 from dataclasses import dataclass
 from enum import Enum
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
-from gif_grid import MeasuredGrid
+from gif_grid import Collage, MeasuredGrid
 
 
 def boundary_points(layout):
     """Visit every grid intersection, including the four outer corners."""
+    if layout.irregular:
+        return list(dict.fromkeys((x, y) for l, t, r, b in layout.boxes
+                                  for x in (l, r) for y in (t, b)))
     xs = [box[0] for box in layout.boxes[:layout.cols]] + [layout.boxes[-1][2]]
     ys = [box[1] for box in layout.boxes[::layout.cols]] + [layout.boxes[-1][3]]
     return [(x, y) for y in ys for x in xs]
@@ -187,7 +190,7 @@ class Confidence(Enum):
 class Assessment:
     confidence: Confidence
     reason: str
-    grid: MeasuredGrid | None = None
+    grid: MeasuredGrid | Collage | None = None
 
     @property
     def message(self):
@@ -298,3 +301,65 @@ def detect_grid(image):
     if margins:
         return (*grid.dimensions, *margins)
     return None
+
+
+def _runs(projection, origin):
+    """Contiguous occupied intervals, excluding outer margins."""
+    spans = []
+    start = None
+    for pos, occupied in enumerate(projection + [0], origin):
+        if occupied and start is None:
+            start = pos
+        elif not occupied and start is not None:
+            spans.append((start, pos))
+            start = None
+    return spans
+
+
+def _split_mask(mask):
+    # Recompute projections inside each piece to find T-shaped junctions.
+    # A missed small piece is more harmful than withholding the whole proposal.
+    pending = [((0, 0, *mask.size), 0)]
+    boxes = []
+    while pending:
+        box, depth = pending.pop()
+        if depth > 16:
+            return None
+        with mask.crop(box) as region:
+            xp, yp = region.getprojection()
+        xs, ys = _runs(xp, box[0]), _runs(yp, box[1])
+        if not xs or not ys or any(b-a < 16 for a, b in xs+ys):
+            return None
+        if len(boxes)+len(pending)+len(xs)*len(ys) > 144:
+            return None
+        for y, b in ys:
+            for x, r in xs:
+                if len(xs) == len(ys) == 1:
+                    boxes.append((x, y, r, b))
+                else:
+                    pending.append(((x, y, r, b), depth+1))
+    if len(boxes) >= 2:
+        return tuple(sorted(boxes, key=lambda box: (box[1], box[0])))
+
+
+def assess_collage(image):
+    """Propose cuts for explicit review only. Never feed the automatic saver."""
+    if max(image.size) > 65535 or image.width*image.height > 40_000_000:
+        return Assessment(Confidence.HOLD, '콜라주 인식 크기 제한을 초과했습니다.')
+    if image.mode != 'RGBA':
+        image = image.convert('RGBA')
+    candidates = set()
+    alpha = image.getchannel('A').point(lambda v: 255 if v > 8 else 0)
+    if alpha.getextrema()[0] == 0:
+        candidates.add(_split_mask(alpha))
+    # JPEG chroma can bleed across a separator even when luma is stable.
+    luma = image.convert('L')
+    for foreground in (lambda v: v < 235, lambda v: v > 20):
+        content = luma.point(lambda v: 255 if foreground(v) else 0)
+        candidates.add(_split_mask(ImageChops.darker(content, alpha)))
+    candidates.discard(None)
+    if len(candidates) != 1:
+        return Assessment(Confidence.HOLD, '직사각형을 구분할 연속된 여백이 부족하거나 경계가 모호합니다.')
+    boxes = candidates.pop()
+    return Assessment(Confidence.REVIEW, f'사진 {len(boxes)}장의 경계와 제외 영역을 확인하세요.',
+                      Collage(image.size, boxes))

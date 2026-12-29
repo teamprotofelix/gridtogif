@@ -4,7 +4,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from batch import Job
-from gif_grid import MeasuredGrid
+from gif_grid import Collage, MeasuredGrid
 
 
 def folder_images(folder):
@@ -20,10 +20,12 @@ class GridOverride:
     gutter: int
     rows: int | None = None
     cols: int | None = None
-    measured: MeasuredGrid | None = None
+    measured: MeasuredGrid | Collage | None = None
 
     def __post_init__(self):
-        if self.measured and self.measured.dimensions != (self.rows, self.cols):
+        if isinstance(self.measured, Collage) and (self.rows, self.cols) != (None, None):
+            raise ValueError('콜라주에 행·열을 지정할 수 없습니다.')
+        if isinstance(self.measured, MeasuredGrid) and self.measured.dimensions != (self.rows, self.cols):
             raise ValueError('측정한 배열과 행·열이 다릅니다.')
         if (self.rows, self.cols) != (None, None) and not all(
                 type(v) is int and 1 <= v <= 12 for v in (self.rows, self.cols)):

@@ -12,8 +12,29 @@ class Layout:
     boxes: tuple
     size: tuple
     remainder: tuple
-    rows: int
-    cols: int
+    rows: int | None
+    cols: int | None
+
+    @property
+    def irregular(self):
+        return self.rows is None
+
+
+@dataclass(frozen=True)
+class Collage:
+    """Independent rectangles in oriented source coordinates."""
+    source_size: tuple[int, int]
+    boxes: tuple[tuple[int, int, int, int], ...]
+
+    def description(self):
+        return f'직사각형 {len(self.boxes)}개 · 사진은 각 영역의 크기로 저장됩니다.'
+
+    def layout(self, size, rows=None, cols=None):
+        if size != self.source_size:
+            raise ValueError('원본 크기가 바뀌었습니다. 콜라주를 다시 인식하세요.')
+        canvas = (max(r-x for x, y, r, b in self.boxes),
+                  max(b-y for x, y, r, b in self.boxes))
+        return Layout(self.boxes, canvas, (0, 0), None, None)
 
 
 @dataclass(frozen=True)
@@ -83,8 +104,9 @@ def grid_layout(width, height, rows, cols, outer=0, gutter=0):
 
 
 def frame_order(layout, column_first=False, reverse=False, limit=0, pingpong=False):
-    seq = ([r*layout.cols+c for c in range(layout.cols) for r in range(layout.rows)]
-           if column_first else list(range(len(layout.boxes))))
+    seq = list(range(len(layout.boxes)))
+    if column_first:
+        seq.sort(key=lambda i: layout.boxes[i][:2])
     if reverse:
         seq.reverse()
     if limit:
@@ -105,12 +127,18 @@ def output_size(size, max_side=0):
     return tuple(max(1, round(v*scale)) for v in size)
 
 
-def make_frame(image, box, size, background='white'):
+def make_frame(image, box, size, background='white', *, canvas=None):
     tile = image.crop(box)
-    if tile.size != size:
-        tile = tile.resize(size, Image.Resampling.LANCZOS)
-    bg = Image.new('RGBA', tile.size, background)
-    bg.alpha_composite(tile)
+    target = size
+    if canvas:
+        # Scale every rectangle by the same factor as the full canvas.
+        scale = max(size) / max(canvas)
+        target = tuple(min(bound, max(1, round(side * scale)))
+                       for side, bound in zip(tile.size, size))
+    if tile.size != target:
+        tile = tile.resize(target, Image.Resampling.LANCZOS)
+    bg = Image.new('RGBA', size, background)
+    bg.alpha_composite(tile, ((size[0]-tile.width)//2, (size[1]-tile.height)//2))
     return bg.convert('RGB')
 
 
@@ -161,7 +189,7 @@ def _frames(image, layout, order, size, background, duration, progress):
     previous = None
     elapsed = 0
     for n, i in enumerate(order, 1):
-        frame = make_frame(image, layout.boxes[i], size, background).quantize(
+        frame = make_frame(image, layout.boxes[i], size, background, canvas=layout.size if layout.irregular else None).quantize(
             colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
         # GIF stores a 16-bit delay in hundredths of a second.
         if previous is not None and (elapsed + duration > 655350 or frame != previous):

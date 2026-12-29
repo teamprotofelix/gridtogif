@@ -870,3 +870,41 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(list(first.result.glob('*.gif')))
         self.assertEqual(second.state, '보류')
         self.assertIsNone(second.result)
+
+    def test_collage_requires_review_before_application(self):
+        from app import GridDialog
+        from test_collage import collage, BOXES
+        app = self.app
+        collage().save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        observed = []
+
+        def check(dialog):
+            if dialog.analysis_job is not None and time.monotonic() < deadline:
+                self.root.after(20, check, dialog)
+                return
+            try:
+                observed.append(dialog.draft()[1].boxes)
+                observed.append(dialog.validate())
+                observed.append(first.override)
+                dialog.ok()
+            finally:
+                if dialog.winfo_exists():
+                    dialog.cancel()
+
+        def start():
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+            dialog.collage_btn.invoke()
+            self.root.after(20, check, dialog)
+
+        deadline = time.monotonic() + 5
+        with patch('app.messagebox.askyesno', side_effect=[False, True]) as confirm:
+            self.root.after(80, start)
+            app.adjust_btn.invoke()
+            self.assertEqual(confirm.call_count, 2)
+        self.assertEqual(observed, [BOXES, False, None])
+        self.assertEqual(first.override.measured.boxes, BOXES)
+        self.assertIsNone(second.override)
+        self.assertEqual(app.request.settings.plan(collage())[0].boxes, BOXES)

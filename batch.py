@@ -7,7 +7,7 @@ from PIL import Image
 
 from guides import Confidence, assess_grid
 
-from gif_grid import (MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
+from gif_grid import (Collage, MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
                       staged_output, validate_output, write_gif)
 
 
@@ -25,7 +25,7 @@ class Settings:
     pingpong: bool
     infinite: bool
     background: str
-    measured: MeasuredGrid | None = None
+    measured: MeasuredGrid | Collage | None = None
     output: str = 'gif'
     photo_format: str = 'PNG'
     quality: int = 95

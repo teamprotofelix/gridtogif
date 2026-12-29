@@ -79,7 +79,7 @@ class PreviewCache:
         for i in order:
             if i not in self.frames:
                 self.frames[i] = make_frame(self.original, layout.boxes[i], frame_size,
-                                            settings.background)
+                                            settings.background, canvas=layout.size if layout.irregular else None)
         return Preview(self.original, layout, order, size, self.source, self.coords,
                        [self.frames[i] for i in order])
 
