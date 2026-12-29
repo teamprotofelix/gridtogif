@@ -64,11 +64,11 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
             app.save_btn.invoke()
         deadline = time.monotonic() + 10
-        while app.action['text'] != '닫기' and time.monotonic() < deadline:
+        while app.busy and time.monotonic() < deadline:
             self.root.update()
             time.sleep(.01)
-        self.assertEqual(app.action['text'], '닫기')
-        app.finish_batch()
+        self.assertFalse(app.busy)
+        self.assertEqual(app.success, 1)
         self.assertEqual(first.state, '대기')
         self.assertEqual(second.state, '완료')
         self.assertEqual(list(self.folder.glob('*.gif')), [second.result])
@@ -220,3 +220,92 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         self.assertFalse(second.preview_error)
         self.assertEqual(app.image.getpixel((0, 0)), (0, 0, 255, 255))
+
+    def wait_batch(self):
+        deadline = time.monotonic() + 10
+        while self.app.busy and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.01)
+        self.assertFalse(self.app.busy)
+
+    def test_batch_stop_locks_list_and_resume_uses_snapshot(self):
+        from threading import Event
+        from batch import run_jobs
+        app = self.app
+        app.add_files(self.paths)
+        started, release = Event(), Event()
+
+        def pause(jobs, notify, stop):
+            def forward(update):
+                notify(update)
+                if update.frame == 1:
+                    started.set()
+                    release.wait(5)
+            run_jobs(jobs, forward, stop)
+
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)), \
+             patch('app.run_jobs', pause):
+            app.save()
+            self.assertTrue(started.wait(3))
+            try:
+                app.clear()
+                app.remove()
+                app.check_all(False)
+                app.save()
+                self.assertEqual(len(app.work.checked), 2)
+                self.assertTrue(app.save_btn.instate(['disabled']))
+                app.vars['duration'].set('400')
+                app.stop_btn.invoke()
+            finally:
+                release.set()
+            self.wait_batch()
+        first, second = app.work.items.values()
+        self.assertEqual((first.state, second.state), ('완료', '미처리'))
+        self.assertIn('중지', app.summary['text'])
+        app.resume_btn.invoke()
+        self.wait_batch()
+        self.assertEqual(second.state, '완료')
+        with Image.open(second.result) as gif:
+            self.assertEqual(gif.info['duration'], 1800)
+        self.assertEqual(len(list(self.folder.glob('*.gif'))), 2)
+        self.assertTrue(app.save_btn.instate(['disabled']))
+
+    def test_retry_cancel_then_apply_current_settings(self):
+        app = self.app
+        self.paths[1].write_bytes(b'invalid')
+        app.add_files(self.paths)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save()
+            self.wait_batch()
+        first, second = app.work.items.values()
+        self.assertEqual((first.state, second.state), ('완료', '실패'))
+        with patch('app.messagebox.askyesnocancel', return_value=None):
+            app.retry_btn.invoke()
+        self.assertFalse(app.busy)
+        self.assertEqual(second.state, '실패')
+        Image.new('RGB', (30, 30), 'blue').save(second.path)
+        app.vars['duration'].set('400')
+        with patch('app.messagebox.askyesnocancel', return_value=True):
+            app.retry_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(app.total, 1)
+        self.assertEqual(second.state, '완료')
+        self.assertEqual(len(list(self.folder.glob('*.gif'))), 2)
+        with Image.open(second.result) as gif:
+            self.assertEqual(gif.info['duration'], 3600)
+
+    def test_worker_fault_keeps_remaining_jobs_recoverable(self):
+        app = self.app
+        app.add_files(self.paths)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)), \
+             patch('batch.process', side_effect=RuntimeError('worker fault')), \
+             patch('app.messagebox.showerror') as warning:
+            app.save()
+            self.wait_batch()
+            warning.assert_called_once()
+        first, second = app.work.items.values()
+        self.assertEqual((first.state, second.state), ('실패', '미처리'))
+        self.assertIn('worker fault', first.error)
+        self.assertIn('비정상 종료', app.summary['text'])
+        self.assertFalse(app.retry_btn.instate(['disabled']))
+        self.assertFalse(app.resume_btn.instate(['disabled']))

@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from batch import Job
+
 
 def folder_images(folder):
     extensions = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}
@@ -17,6 +19,7 @@ class Item:
     id: str = field(default_factory=lambda: uuid4().hex, init=False)
     checked: bool = True
     state: str = '대기'
+    job: Job | None = None
     result: Path | None = None
     error: str = ''
     preview_error: str = ''

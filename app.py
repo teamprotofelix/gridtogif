@@ -1,5 +1,8 @@
 """Grid to GIF – standalone Tkinter desktop app."""
+import os
 import queue
+import subprocess
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -7,7 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import ImageTk
 from gif_grid import save_gif, single_destination
 from preview import PreviewWorker, Request
-from batch import Settings, convert
+from batch import Settings, Update, apply_update, explain_failure, run_jobs, snapshot, targets
 from worklist import WorkList, folder_images
 
 BG = '#141a24'
@@ -37,6 +40,7 @@ class App:
         self.index = 0
         self.preview_duration = 200
         self.playing = True
+        self.folder = None
         self.busy = False
         self.events = queue.Queue()
         self.vars = {k: tk.StringVar(value=v) for k,v in dict(
@@ -118,6 +122,28 @@ class App:
         self.count.pack(side='left')
         self.status = ttk.Label(footer, style='Muted.TLabel', width=1)
         self.status.pack(side='left', fill='x', expand=True, padx=10)
+
+        recovery = ttk.Frame(outer)
+        recovery.pack(side='bottom', fill='x', pady=(6, 0))
+        self.resume_btn = ttk.Button(recovery, text='이어서 저장', width=-1,
+                                     command=lambda: self.recover('resume'))
+        self.retry_btn = ttk.Button(recovery, text='실패만 재시도', width=-1,
+                                    command=lambda: self.recover('retry'))
+        self.all_btn = ttk.Button(recovery, text='전체 재변환', width=-1, command=self.reexport)
+        self.folder_btn = ttk.Button(recovery, text='결과 폴더 열기', width=-1, command=self.open_results)
+        self.stop_btn = ttk.Button(recovery, text='현재 파일 완료 후 중지', width=-1,
+                                   command=self.stop_batch)
+        for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
+            button.pack(side='left', padx=(0, 5))
+        self.destination = ttk.Label(recovery, style='Muted.TLabel', width=1)
+        self.destination.pack(side='left', fill='x', expand=True)
+        self.progress = ttk.Frame(outer)
+        self.summary = ttk.Label(self.progress, width=1)
+        self.summary.pack(side='left', fill='x', expand=True)
+        self.bar = ttk.Progressbar(self.progress, length=120)
+        self.bar.pack(side='right')
+        self.frame_status = ttk.Label(self.progress, style='Muted.TLabel')
+        self.frame_status.pack(side='right', padx=8)
 
         opts = self.options = ttk.Frame(outer)
         opts.pack(fill='x', pady=(0, 8))
@@ -226,6 +252,7 @@ class App:
         self.anim_opts.grid(row=0, column=1, sticky='nsew', padx=(3, 0))
         if compact == bool(self.options.winfo_manager()):
             self.toggle_settings()
+        self.fit_detail()
 
     def toggle_settings(self):
         if self.options.winfo_manager():
@@ -234,6 +261,11 @@ class App:
         else:
             self.options.pack(before=self.workspace, fill='x', pady=(0, 8))
             self.options_btn.configure(text='설정 접기')
+
+        self.fit_detail()
+
+    def fit_detail(self):
+        self.detail.configure(height=1 if self.compact and self.options.winfo_manager() else 3)
 
     def show_mode(self):
         for col, (name, cv) in enumerate([('원본', self.source_canvas), ('재생', self.animation_canvas)]):
@@ -316,7 +348,7 @@ class App:
         self.update_controls()
 
     def render(self, item):
-        state = '오류' if item.preview_error else item.state
+        state = '오류' if item.preview_error and item.state == '대기' else item.state
         icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○'}.get(state, '…')
         self.tree.item(item.id, values=('☑' if item.checked else '☐', self.work.label(item),
                                         f'{icon} {state}', item.size))
@@ -355,14 +387,30 @@ class App:
         total = len(self.work.items)
         checked = len(self.work.checked)
         errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
+        items = self.work.items.values()
+        new = targets(items, 'new')
+        resume = targets(items, 'resume')
+        retry = targets(items, 'retry')
+        for button, group in [(self.resume_btn, resume), (self.retry_btn, retry), (self.all_btn, total)]:
+            button.configure(state='normal' if group and not self.busy else 'disabled')
+        self.resume_btn.configure(text=f'이어서 저장 {len(resume)}')
+        self.retry_btn.configure(text=f'실패만 재시도 {len(retry)}')
+        self.folder_btn.configure(state='normal' if self.folder else 'disabled')
+        if not self.busy:
+            self.destination.configure(text=str(self.folder or ''))
         self.count.configure(text=f'선택 {checked}/{total}장 · 오류 {errors}장')
         for index, button in enumerate(self.actions):
             button.configure(state='disabled' if self.busy or (index >= 2 and not total) else 'normal')
         if self.busy:
             self.save_btn.configure(state='disabled')
             return
-        enabled = checked and (total > 1 or self.layout)
-        self.save_btn.configure(text=f'선택 {checked}장 저장…' if total > 1 else 'GIF 저장…',
+        enabled = new if total > 1 else checked and self.layout
+        if not total:
+            self.progress.pack_forget()
+            self.folder = None
+            self.folder_btn.configure(state='disabled')
+            self.destination.configure(text='')
+        self.save_btn.configure(text=f'신규 {len(new)}장 저장…' if total > 1 else 'GIF 저장…',
                                 state='normal' if enabled else 'disabled')
 
     def preview_selected(self, event=None):
@@ -546,7 +594,11 @@ class App:
         try:
             settings = self.settings()
             if len(self.work.items) > 1:
-                self.save_batch(settings)
+                items = targets(self.work.items.values(), 'new')
+                if items:
+                    folder = self.choose_folder(items)
+                    if folder:
+                        self.start_batch(snapshot(items, settings, folder))
                 return
             if self.image is None:
                 return
@@ -570,6 +622,11 @@ class App:
         if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{dest}\n기존 파일을 교체할까요?'):
             return
         self.single_item = self.work.checked[0]
+        self.single_item.job = None
+        self.single_item.state = '처리 중'
+        self.single_item.error = ''
+        self.render(self.single_item)
+        self.progress.pack_forget()
         self.busy = True
         self.update_controls()
         self.save_btn.configure(text='GIF 제작 중…')
@@ -580,94 +637,164 @@ class App:
                                   lambda n, t: self.events.put(('progress', n, t)),
                                   overwrite=overwrite)
                 self.events.put(('done',dest,result))
-            except Exception as e: self.events.put(('error',str(e)))
+            except Exception as e: self.events.put(('error', explain_failure('write', e)))
         threading.Thread(target=worker,daemon=True).start()
 
-    def save_batch(self, settings):
-        folder = filedialog.askdirectory(title='GIF를 저장할 폴더 선택', initialdir=self.work.checked[0].path.parent)
-        if not folder:
+    def choose_folder(self, items):
+        folder = filedialog.askdirectory(title='GIF를 저장할 폴더 선택',
+                                         initialdir=items[0].path.parent)
+        return Path(folder) if folder else None
+
+    def reexport(self):
+        if self.busy:
             return
-        self.batch_items = self.work.checked
-        self.folder = Path(folder)
-        paths = tuple(item.path for item in self.batch_items)
+        items = targets(self.work.items.values(), 'all')
+        if not items or not messagebox.askyesno(
+                '전체 재변환', f'체크 여부와 관계없이 {len(items)}장을 현재 설정으로 변환할까요?\n'
+                           '기존 결과는 유지하고 파일명이 겹치면 번호를 붙입니다.'):
+            return
+        try:
+            settings = self.settings()
+        except ValueError as exc:
+            messagebox.showerror('설정 오류', str(exc))
+            return
+        folder = self.choose_folder(items)
+        if folder:
+            self.start_batch(snapshot(items, settings, folder))
+
+    def recover(self, mode):
+        if self.busy:
+            return
+        items = targets(self.work.items.values(), mode)
+        if not items:
+            return
+        settings = None
+        if mode == 'retry':
+            use_current = messagebox.askyesnocancel(
+                '실패만 재시도', f'실패한 {len(items)}장에 현재 화면 설정을 적용할까요?\n'
+                '예 — 현재 설정으로 다시 저장\n아니요 — 파일별 이전 설정으로 다시 저장\n취소 — 돌아가기')
+            if use_current is None:
+                return
+            if use_current:
+                try:
+                    settings = self.settings()
+                except ValueError as exc:
+                    messagebox.showerror('설정 오류', str(exc))
+                    return
+        folder = None
+        folders = {item.job.folder for item in items}
+        if not all(path.is_dir() for path in folders):
+            if not messagebox.askokcancel('저장 폴더 확인', '이전 폴더가 없습니다. 복구할 파일의 새 폴더를 선택하세요.'):
+                return
+            folder = self.choose_folder(items)
+            if not folder:
+                return
+        elif mode == 'retry' and any(i.error.startswith('쓰기 실패') for i in items):
+            if messagebox.askyesno('저장 폴더 확인', '쓰기 실패가 있었습니다. 새 폴더에 저장할까요?'):
+                folder = self.choose_folder(items)
+                if not folder:
+                    return
+        self.start_batch(snapshot(items, settings, folder))
+
+    def open_results(self):
+        try:
+            if sys.platform == 'win32':
+                os.startfile(self.folder)
+            else:
+                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(self.folder)])
+        except OSError as exc:
+            messagebox.showerror('폴더 열기 실패', str(exc))
+
+    def start_batch(self, jobs):
+        if self.busy or not jobs:
+            return
         self.busy = True
-        self.update_controls()
         self.stop = threading.Event()
-        self.success = self.failed = 0
-        dialog = self.dialog = tk.Toplevel(self.root)
-        dialog.title('GIF 일괄 저장')
-        dialog.transient(self.root)
-        dialog.configure(bg=BG, padx=16, pady=16)
-        dialog.grab_set()
-        self.summary = ttk.Label(dialog, text=f'총 {len(paths)}장')
-        self.summary.pack(anchor='w')
-        self.bar = ttk.Progressbar(dialog, maximum=len(paths))
-        self.bar.pack(fill='x', pady=10)
-        table = ttk.Frame(dialog)
-        table.pack(fill='both', expand=True)
-        tree = self.results = ttk.Treeview(table, columns=('src','state','detail'),
-                                           show='headings', height=12)
-        for key, title, width in [('src','원본',220), ('state','진행 상태',130), ('detail','저장 이름 / 실패 사유',350)]:
-            tree.heading(key, text=title)
-            tree.column(key, width=width)
-        scroll = ttk.Scrollbar(table, command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side='right', fill='y')
-        tree.pack(fill='both', expand=True)
-        for i, item in enumerate(self.batch_items):
-            tree.insert('', 'end', iid=str(i), values=(self.work.label(item), '대기', ''))
-        ttk.Label(dialog, text=folder, wraplength=680, style='Muted.TLabel').pack(anchor='w', pady=8)
-        self.action = ttk.Button(dialog, text='현재 파일 완료 후 중지', command=self.stop_batch)
-        self.action.pack(anchor='e')
-        dialog.protocol('WM_DELETE_WINDOW', self.stop_batch)
+        self.batch_ids = frozenset(j.id for j in jobs)
+        self.remaining = {j.id: j for j in jobs}
+        self.total = len(jobs)
+        self.success = self.failed = self.unprocessed = 0
+        self.folder = jobs[0].folder
+        self.bar.configure(maximum=self.total, value=0)
+        self.summary.configure(text=f'처리 0/{self.total}장')
+        self.frame_status.configure(text='')
+        anchor = self.options if self.options.winfo_manager() else self.workspace
+        self.progress.pack(side='bottom', fill='x', pady=(6, 0), before=anchor)
+        self.stop_btn.configure(state='normal', text='현재 파일 완료 후 중지')
+        self.stop_btn.pack(side='left', before=self.resume_btn, padx=(0, 5))
+        for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
+            button.pack_forget()
+        for job in jobs:
+            item = self.work.items[job.id]
+            apply_update(item, Update(job, '대기'))
+            self.render(item)
+        self.update_controls()
         events, stop = self.events, self.stop
 
-        def notify(index, state, detail=''):
-            events.put(('batch', index, state, detail))
-
         def worker():
+            failure = '작업 스레드가 예기치 않게 종료되었습니다.'
             try:
-                convert(paths, folder, settings, notify, stop)
+                run_jobs(jobs, events.put, stop)
+                failure = None
+            except Exception as exc:
+                failure = f'{type(exc).__name__} {exc}'
             finally:
-                events.put(('finished',))
+                events.put(('finished', failure))
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError as exc:
+            self.finish_batch(str(exc))
 
     def stop_batch(self):
         self.stop.set()
-        self.action.configure(text='현재 파일 처리 중…', state='disabled')
+        self.stop_btn.configure(text='중지 요청됨', state='disabled')
 
-    def batch_event(self, event):
-        if event[0] == 'batch':
-            _, index, state, detail = event
-            item = self.batch_items[index]
-            if state in ('완료', '실패'):
-                item.state = state
-                if state == '완료':
-                    item.preview_error = ''
-                item.error = detail if state == '실패' else ''
-                item.result = self.folder / detail if state == '완료' else None
-                self.render(item)
-            self.results.item(str(index), values=(self.work.label(item), state, detail))
-            self.results.see(str(index))
-            self.success += state == '완료'
-            self.failed += state == '실패'
+    def batch_event(self, update):
+        job = update.job
+        if update.frame:
+            self.frame_status.configure(text=f'프레임 {update.frame}/{update.total}')
+            return
+        item = self.work.items[job.id]
+        apply_update(item, update)
+        self.render(item)
+        if update.state == '처리 중':
+            self.folder = job.folder
+            self.destination.configure(text=f'{job.path.name} → {self.folder}')
+            self.frame_status.configure(text='불러오는 중')
+            return
+        self.remaining.pop(job.id)
+        self.success += update.state == '완료'
+        self.failed += update.state == '실패'
+        self.unprocessed += update.state == '미처리'
+        self.frame_status.configure(text='')
+        self.show_progress()
+
+    def show_progress(self, prefix='처리'):
         done = self.success + self.failed
-        total = len(self.batch_items)
         self.bar.configure(value=done)
-        text = f'{done} / {total}장 처리   ·   성공 {self.success}   ·   실패 {self.failed}'
-        if event[0] == 'finished':
-            for i in range(done, total):
-                self.results.set(str(i), 'state', '취소')
-            text += f'   ·   취소 {total - done}'
-            self.action.configure(text='닫기', state='normal', command=self.finish_batch)
-            self.dialog.protocol('WM_DELETE_WINDOW', self.finish_batch)
-        self.summary.configure(text=text)
+        self.summary.configure(text=f'{prefix} {done}/{self.total}장 · 성공 {self.success} · '
+                                    f'실패 {self.failed} · 미처리 {self.unprocessed}')
 
-    def finish_batch(self):
-        self.dialog.destroy()
+    def finish_batch(self, failure):
+        if self.remaining and not failure:
+            failure = '일부 파일의 저장 결과를 받지 못했습니다.'
+        for job in list(self.remaining.values()):
+            active = self.work.items[job.id].state == '처리 중'
+            self.batch_event(Update(job, '실패' if active else '미처리',
+                                    error=f'작업 중단 · 결과 파일을 확인하세요.\n{failure}' if active else ''))
+        prefix = '중지' if self.unprocessed else '처리'
+        self.show_progress('비정상 종료' if failure else prefix)
         self.busy = False
+        self.stop_btn.pack_forget()
+        for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
+            button.pack(side='left', before=self.destination, padx=(0, 5))
         self.update_controls()
+        if self.current in self.batch_ids and self.work.items[self.current].state == '완료':
+            # A repaired source may have replaced a file that failed to preview.
+            self.preview_selected()
+        if failure:
+            messagebox.showerror('저장 작업 중단', f'처리 결과를 확인한 후 다시 시도하세요.\n{failure}')
 
     def poll(self):
         result = self.worker.take()
@@ -679,8 +806,11 @@ class App:
         try:
             while True:
                 event=self.events.get_nowait()
-                if event[0] in ('batch', 'finished'):
+                if isinstance(event, Update):
                     self.batch_event(event)
+                    continue
+                if event[0] == 'finished':
+                    self.finish_batch(event[1])
                     continue
                 if event[0]=='progress': self.save_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
                 else:
@@ -689,6 +819,8 @@ class App:
                     item.state = '완료' if event[0] == 'done' else '실패'
                     item.result = event[1] if event[0] == 'done' else None
                     item.error = '' if item.result else event[1]
+                    if item.result:
+                        self.folder = item.result.parent
                     self.render(item)
                     self.update_controls()
                     if event[0]=='done': messagebox.showinfo('GIF 저장 완료',f'{event[1]}\n\n{event[2][0]}×{event[2][1]}px')

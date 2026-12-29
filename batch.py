@@ -2,7 +2,9 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from gif_grid import (load_image, grid_layout, frame_order, publish_new,
+from PIL import Image
+
+from gif_grid import (OutputLimitError, load_image, grid_layout, frame_order, publish_new,
                       staged_output, validate_output, write_gif)
 
 
@@ -41,21 +43,102 @@ def publish_batch(temp, folder, stem):
             number += 1
 
 
-def convert(paths, folder, settings, notify, stop):
-    folder = Path(folder)
-    for index, path in enumerate(paths):
+@dataclass(frozen=True)
+class Job:
+    id: str
+    path: Path
+    settings: Settings
+    folder: Path
+
+
+@dataclass(frozen=True)
+class Update:
+    job: Job
+    state: str
+    frame: int = 0
+    total: int = 0
+    result: Path | None = None
+    error: str = ''
+    cause: str = ''
+
+
+def targets(items, mode):
+    """Recovery follows the original jobs even if checkboxes have changed."""
+    if mode == 'all':
+        return list(items)
+    if mode == 'new':
+        return [i for i in items if i.checked and
+                (i.state == '대기' or (i.state == '실패' and i.job is None))]
+    state = {'resume': '미처리', 'retry': '실패'}[mode]
+    return [i for i in items if i.state == state and i.job is not None]
+
+
+def snapshot(items, settings=None, folder=None):
+    return tuple(Job(i.id, i.path, settings if settings is not None else i.job.settings,
+                     Path(folder) if folder is not None else i.job.folder) for i in items)
+
+
+def apply_update(item, update):
+    item.job = update.job
+    item.state = update.state
+    item.error = update.error
+    if update.state == '완료':
+        item.result = update.result
+        item.preview_error = ''
+
+
+def explain_failure(stage, exc):
+    if isinstance(exc, (MemoryError, OutputLimitError, Image.DecompressionBombError)):
+        hint = '메모리 제한 · 원본 해상도나 최대 변을 줄여 주세요.'
+    else:
+        hint = {
+            'read': '읽기 실패 · 원본 파일과 접근 권한을 확인하세요.',
+            'grid': '격자 불일치 · 행과 열, 외곽 및 간격을 확인하세요.',
+            'write': '쓰기 실패 · 저장 폴더와 쓰기 권한, 여유 공간을 확인하세요.',
+        }[stage]
+    return f'{hint}\n{type(exc).__name__} {exc}'.rstrip()
+
+
+def process(job, notify):
+    settings = job.settings
+    stage = 'read'
+    try:
+        with load_image(job.path) as image:
+            stage = 'grid'
+            layout, order = settings.plan(image)
+            stage = 'write'
+            with staged_output(job.folder) as temp:
+                write_gif(image, layout, order, temp, settings.duration,
+                          settings.max_side, settings.infinite, settings.background,
+                          lambda n, total: notify(Update(job, '처리 중', n, total)))
+                target = publish_batch(temp, job.folder, job.path.stem)
+    except (OSError, ValueError, MemoryError, Image.DecompressionBombError, SyntaxError) as exc:
+        return Update(job, '실패', error=explain_failure(stage, exc), cause=str(exc))
+    return Update(job, '완료', result=target)
+
+
+def run_jobs(jobs, notify, stop):
+    for job in jobs:
         if stop.is_set():
-            break
-        notify(index, '불러오는 중')
-        try:
-            with load_image(path) as image:
-                layout, order = settings.plan(image)
-                with staged_output(folder) as temp:
-                    write_gif(image, layout, order, temp, settings.duration,
-                              settings.max_side, settings.infinite, settings.background,
-                              lambda n, total: notify(index, f'프레임 {n}/{total}'))
-                    target = publish_batch(temp, folder, path.stem)
-        except Exception as exc:
-            notify(index, '실패', str(exc))
-        else:
-            notify(index, '완료', target.name)
+            notify(Update(job, '미처리'))
+            continue
+        notify(Update(job, '처리 중'))
+        notify(process(job, notify))
+
+
+def convert(paths, folder, settings, notify, stop):
+    """Keep the original index-based interface for non-GUI callers."""
+    jobs = tuple(Job(str(index), path, settings, Path(folder)) for index, path in enumerate(paths))
+
+    def forward(update):
+        index = int(update.job.id)
+        if update.state == '완료':
+            notify(index, '완료', update.result.name)
+        elif update.state == '실패':
+            notify(index, '실패', update.cause)
+        elif update.frame:
+            notify(index, f'프레임 {update.frame}/{update.total}')
+        elif update.state == '처리 중':
+            notify(index, '불러오는 중')
+
+    run_jobs(jobs, forward, stop)
