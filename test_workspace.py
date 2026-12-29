@@ -114,7 +114,7 @@ class WorkspaceTests(unittest.TestCase):
             self.root.update()
             for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn,
                            app.auto_save_btn, app.save_btn, app.play_btn, app.output_combo,
-                           app.format_combo, app.quality_spin]:
+                           app.format_combo, app.quality_spin, app.collage_toggle]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -973,3 +973,32 @@ class WorkspaceTests(unittest.TestCase):
         for n, box in enumerate(expected, 1):
             with Image.open(item.result / f'{item.path.stem}_{n:03d}.png') as photo:
                 self.assertEqual(photo.size, (box[2]-box[0], box[3]-box[1]))
+
+    def test_collage_auto_single_and_batch(self):
+        from test_collage import collage, BOXES
+        from worklist import GridOverride
+        app = self.app
+        collage().save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        first.override = GridOverride(1, 2)
+        self.assertFalse(app.auto_collage.get())
+        app.collage_toggle.invoke()
+        app.vars['output'].set('개별 사진')
+        app.auto_save_btn.invoke()
+        self.assertTrue(app.collage_toggle.instate(['disabled']))
+        self.wait_batch()
+        self.assertEqual(len(list(first.result.glob('*.png'))), len(BOXES))
+        self.assertIn('콜라주 4개 영역', first.auto_note)
+        self.assertEqual(first.override, GridOverride(1, 2))
+        app.vars['output'].set('GIF')
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.auto_batch_btn.invoke()
+            app.auto_collage.set(False)
+            self.wait_batch()
+        with Image.open(first.result) as gif:
+            self.assertEqual(gif.n_frames, 4)
+        self.assertEqual(second.state, '보류')
+        self.assertIn('영역 편집', second.auto_note)
+        self.assertIsNone(second.result)

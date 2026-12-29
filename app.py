@@ -14,7 +14,7 @@ from collage_editor import CollageEditor
 from guides import Assessment, Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, explain_failure, process,
-                   recovery_jobs, run_jobs, snapshot, targets)
+                   recovery_jobs, review_note, run_jobs, snapshot, targets)
 from worklist import GridOverride, WorkList, folder_images
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
@@ -496,6 +496,9 @@ class App:
         ttk.Label(output, text='JPG 품질').pack(side='left')
         self.quality_spin = self.spin(output, 'quality', 1, 100, width=4)
         self.quality_spin.pack(side='left', padx=6)
+        self.auto_collage = tk.BooleanVar(self.root, False)
+        self.collage_toggle = ttk.Checkbutton(output, text='콜라주 자동 인식', variable=self.auto_collage)
+        self.collage_toggle.pack(side='right')
         self.output_hint = ttk.Label(output, style='Muted.TLabel', width=1)
         self.output_hint.pack(side='left', fill='x', expand=True, padx=6)
 
@@ -625,6 +628,7 @@ class App:
         if compact == self.compact:
             return
         self.compact = compact
+        self.sync_output()
         self.mode.set('재생' if compact else '나란히')
         self.show_mode()
         self.grid_opts.grid(row=0, column=0, sticky='nsew', padx=(0, 3))
@@ -865,10 +869,11 @@ class App:
         jpg = photos and self.vars['photo_format'].get() == 'JPG'
         self.format_combo.configure(state='readonly' if photos else 'disabled')
         self.quality_spin.configure(state='normal' if jpg else 'disabled')
-        self.output_hint.configure(text='사진은 원본 크기' if photos else '')
+        self.output_hint.configure(text='사진은 원본 크기' if photos and not self.compact else '')
         self.update_controls()
 
     def update_controls(self):
+        self.collage_toggle.configure(state='disabled' if self.busy else 'normal')
         self.auto_save_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
         self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
@@ -1110,7 +1115,8 @@ class App:
             return
         folder = self.choose_folder(items)
         if folder:
-            self.start_batch(snapshot(items, settings, folder, automatic=True))
+            self.start_batch(snapshot(items, settings, folder, automatic=True,
+                                      collage=self.auto_collage.get()))
 
     def auto_save(self):
         if self.busy or not self.current:
@@ -1120,7 +1126,8 @@ class App:
             return
         item = self.work.items[selection[0]]
         try:
-            job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent, automatic=True)
+            job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent,
+                      automatic=True, collage=self.auto_collage.get())
         except ValueError as exc:
             messagebox.showerror('저장 설정 오류', str(exc))
             return
@@ -1168,7 +1175,7 @@ class App:
             message = f'자동 저장 {update.state} · {reason.splitlines()[0]}'
             item.auto_note = f'자동 저장 {update.state} · {reason}'
             if update.state in ('보류', '확인 필요'):
-                item.auto_note += '\n이 파일만 조정에서 경계를 확인한 뒤 일반 저장을 이용하세요.'
+                item.auto_note = '자동 저장 ' + review_note(update)
         self.summary.configure(text=message)
         self.render(item)
         self.update_controls()

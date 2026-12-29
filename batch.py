@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
-from guides import Confidence, assess_grid
+from guides import Confidence, assess_auto_collage, assess_grid
 
 from gif_grid import (Collage, MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
                       staged_output, validate_output, write_gif)
@@ -69,6 +69,7 @@ class Job:
     settings: Settings
     folder: Path
     automatic: bool = False
+    collage: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,11 +94,11 @@ def targets(items, mode):
     return [i for i in items if i.state == state and i.job is not None]
 
 
-def snapshot(items, settings=None, folder=None, *, automatic=False):
+def snapshot(items, settings=None, folder=None, *, automatic=False, collage=False):
     if settings is None:
         return recovery_jobs(items, folder=folder)
     return tuple(Job(item.id, item.path, settings if automatic else item.effective(settings),
-                     Path(folder) if folder is not None else item.job.folder, automatic)
+                     Path(folder) if folder is not None else item.job.folder, automatic, collage)
                  for item in items)
 
 
@@ -122,12 +123,18 @@ def apply_update(item, update):
         item.result = update.result
         if update.job.automatic:
             settings = update.job.settings
-            item.auto_note = f'자동 저장 완료 · {settings.rows}행 × {settings.cols}열 · {update.result.name}'
+            label = (f'콜라주 {len(settings.measured.boxes)}개 영역' if update.job.collage
+                     else f'{settings.rows}행 × {settings.cols}열')
+            item.auto_note = f'자동 저장 완료 · {label} · {update.result.name}'
         else:
             item.preview_error = ''
     elif update.state in ('확인 필요', '보류'):
-        item.auto_note = (f'{update.state} · {update.cause}\n'
-                          '이 파일만 조정에서 경계를 확인하고 적용한 뒤 일반 저장을 이용하세요.')
+        item.auto_note = review_note(update)
+
+
+def review_note(update):
+    action = '이 파일만 조정 → 콜라주 인식 또는 영역 편집' if update.job.collage else '이 파일만 조정'
+    return f'{update.state} · {update.cause}\n{action}에서 경계를 확인하고 적용한 뒤 일반 저장을 이용하세요.'
 
 
 def explain_failure(stage, exc):
@@ -217,15 +224,22 @@ def process(job, notify):
             if job.automatic:
                 # Analyze and encode the same decoded pixels, even if the file
                 # is replaced while this job is running.
-                assessment = assess_grid(image)
+                assessment = assess_auto_collage(image) if job.collage else assess_grid(image)
                 if assessment.confidence is not Confidence.HIGH or assessment.grid is None:
                     return Update(job, assessment.confidence.value, cause=assessment.reason)
                 grid = assessment.grid
-                rows, cols = grid.dimensions
-                if settings.limit > rows*cols:
+                if isinstance(grid, Collage):
+                    count = len(grid.boxes)
+                    label = f'콜라주 {count}장'
+                    settings = replace(settings, measured=grid)
+                else:
+                    rows, cols = grid.dimensions
+                    count = rows * cols
+                    label = f'{rows}행 × {cols}열'
+                    settings = replace(settings, rows=rows, cols=cols, outer=0, gutter=0, measured=grid)
+                if settings.limit > count:
                     return Update(job, '확인 필요',
-                                  cause=f'{rows}행 × {cols}열입니다. 프레임 수를 {rows*cols} 이하로 줄이세요.')
-                settings = replace(settings, rows=rows, cols=cols, outer=0, gutter=0, measured=grid)
+                                  cause=f'{label}입니다. 프레임 수를 {count} 이하로 줄이세요.')
                 job = replace(job, settings=settings)
             layout, order = settings.plan(image)
             stage = 'write'
