@@ -101,3 +101,24 @@ class RecoveryTests(unittest.TestCase):
         with patch('batch.load_image', side_effect=MemoryError):
             self.run_plan(snapshot(items, self.settings, self.folder))
         self.assertIn('메모리 제한', items[0].error)
+
+    def test_auto_resume_and_retry_use_fresh_detection(self):
+        from batch import recovery_jobs
+        from test_confidence import broken_sheet
+        items = self.create(3)
+        for item in items:
+            broken_sheet(0).save(item.path)
+        jobs = snapshot(items, self.settings, self.folder, automatic=True)
+        self.run_plan(jobs, lambda u: self.stop.set() if u.frame else None)
+        self.assertEqual([i.state for i in items], ['완료', '미처리', '미처리'])
+        broken_sheet(10).save(items[1].path)
+        items[2].path.write_bytes(b'corrupt')
+        remaining = recovery_jobs(targets(items, 'resume'))
+        self.assertEqual(remaining, jobs[1:])
+        self.run_plan(remaining)
+        self.assertEqual([i.state for i in items], ['완료', '보류', '실패'])
+        broken_sheet(4).save(items[2].path)
+        self.run_plan(recovery_jobs(targets(items, 'retry')))
+        self.assertEqual(items[2].state, '확인 필요')
+        self.assertFalse(targets(items, 'new'))
+        self.assertEqual(len(list(self.folder.glob('*.gif'))), 1)

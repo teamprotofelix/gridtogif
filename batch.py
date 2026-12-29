@@ -55,6 +55,7 @@ class Job:
     path: Path
     settings: Settings
     folder: Path
+    automatic: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,9 +80,25 @@ def targets(items, mode):
     return [i for i in items if i.state == state and i.job is not None]
 
 
-def snapshot(items, settings=None, folder=None):
-    return tuple(Job(i.id, i.path, i.effective(settings) if settings is not None else i.job.settings,
-                     Path(folder) if folder is not None else i.job.folder) for i in items)
+def snapshot(items, settings=None, folder=None, *, automatic=False):
+    if settings is None:
+        return recovery_jobs(items, folder=folder)
+    return tuple(Job(item.id, item.path, settings if automatic else item.effective(settings),
+                     Path(folder) if folder is not None else item.job.folder, automatic)
+                 for item in items)
+
+
+def recovery_jobs(items, settings=None, folder=None):
+    """Retain each job's mode, even when retrying with current GIF options."""
+    jobs = []
+    for item in items:
+        job = item.job
+        if settings is not None:
+            job = replace(job, settings=settings if job.automatic else item.effective(settings))
+        if folder is not None:
+            job = replace(job, folder=Path(folder))
+        jobs.append(job)
+    return tuple(jobs)
 
 
 def apply_update(item, update):
@@ -90,7 +107,14 @@ def apply_update(item, update):
     item.error = update.error
     if update.state == '완료':
         item.result = update.result
-        item.preview_error = ''
+        if update.job.automatic:
+            settings = update.job.settings
+            item.auto_note = f'자동 저장 완료 · {settings.rows}행 × {settings.cols}열 · {update.result.name}'
+        else:
+            item.preview_error = ''
+    elif update.state in ('확인 필요', '보류'):
+        item.auto_note = (f'{update.state} · {update.cause}\n'
+                          '이 파일만 조정에서 경계를 확인하고 적용한 뒤 일반 저장을 이용하세요.')
 
 
 def explain_failure(stage, exc):
@@ -105,13 +129,13 @@ def explain_failure(stage, exc):
     return f'{hint}\n{type(exc).__name__} {exc}'.rstrip()
 
 
-def process(job, notify, *, automatic=False):
+def process(job, notify):
     settings = job.settings
     stage = 'read'
     try:
         with load_image(job.path) as image:
             stage = 'grid'
-            if automatic:
+            if job.automatic:
                 # Analyze and encode the same decoded pixels, even if the file
                 # is replaced while this job is running.
                 assessment = assess_grid(image)
