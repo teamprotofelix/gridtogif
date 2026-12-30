@@ -1151,3 +1151,67 @@ class WorkspaceTests(unittest.TestCase):
         self.inspect_pending(failed)
         self.assertIs(item.override, previous)
         self.assertEqual(item.state, '보류')
+
+    def test_save_only_reviewed_with_current_output(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        image = broken_sheet(4)
+        image.save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, untouched = app.work.items.values()
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.inspect_pending(lambda d: d.ok())
+        self.wait_preview()
+        self.assertTrue(app.reviewed_btn.winfo_ismapped())
+        self.assertIn('검토 완료', app.tree.set(first.id, 'state'))
+        app.toggle_check(key=first.id)
+        self.assertTrue(app.reviewed_btn.instate(['disabled']))
+        app.toggle_check(key=first.id)
+        with patch('app.filedialog.askdirectory', return_value=''):
+            app.reviewed_btn.invoke()
+        self.assertEqual(first.state, '대기')
+        app.vars['output'].set('GIF + 사진')
+        app.preset(2, 2)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.reviewed_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(first.state, '완료')
+        self.assertEqual(len(list(first.result.glob('*.png'))), 12)
+        self.assertEqual(len(list(first.result.glob('*.gif'))), 1)
+        self.assertEqual(untouched.state, '대기')
+        self.assertIsNone(untouched.job)
+        self.assertFalse(app.reviewed_btn.winfo_ismapped())
+
+    def test_reviewed_single_gif_rechecks_pixels_before_replacing(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        image = broken_sheet(4)
+        image.save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        item = app.work.items[app.current]
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.inspect_pending(lambda d: d.ok())
+        self.wait_preview()
+        old = item.review_digest
+        image.putpixel((5, 5), (0, 0, 0, 255))
+        image.save(item.path)
+        dest = self.folder / 'keep.gif'
+        dest.write_bytes(b'keep')
+        with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+                patch('app.messagebox.askyesno', return_value=True), \
+                patch('app.messagebox.showinfo'), patch('app.messagebox.showerror'):
+            app.save()
+            self.wait_batch()
+        self.assertEqual(item.state, '확인 필요')
+        self.assertEqual(dest.read_bytes(), b'keep')
+        with patch('app.messagebox.askyesno', return_value=True) as approval:
+            self.inspect_pending(lambda d: d.ok())
+            approval.assert_called_once()
+        self.assertNotEqual(old, item.review_digest)
+        self.assertEqual(item.state, '대기')

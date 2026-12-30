@@ -47,6 +47,7 @@ class Item:
     auto_note: str = ''
     size: str = '—'
     override: GridOverride | None = None
+    review_digest: bytes | None = None
 
     def effective(self, common):
         if self.override is None:

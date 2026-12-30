@@ -122,3 +122,40 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(items[2].state, '확인 필요')
         self.assertFalse(targets(items, 'new'))
         self.assertEqual(len(list(self.folder.glob('*.gif'))), 1)
+
+    def test_reviewed_targets_and_recovery_detect_same_size_replacement(self):
+        from batch import pixel_digest, recovery_jobs
+        from gif_grid import load_image
+        items = self.create(5)
+        first, unchecked, done, pending, new = items
+        for item in items[:-1]:
+            with load_image(item.path) as source:
+                item.review_digest = pixel_digest(source)
+        unchecked.checked = False
+        done.state = '완료'
+        pending.state = '확인 필요'
+        self.assertEqual(targets(items, 'reviewed'), [first])
+        self.assertEqual(targets(items, 'new'), [first, new])
+        job, = snapshot([first], self.settings, self.folder)
+        first.job = job
+        first.state = '미처리'
+        Image.new('RGB', (30, 30), 'green').save(first.path)
+        first.result = self.folder / 'previous.gif'
+        first.result.write_bytes(b'keep')
+        self.run_plan(recovery_jobs(targets(items, 'resume')))
+        self.assertEqual(first.state, '확인 필요')
+        self.assertIn('원본이 변경', first.auto_note)
+        self.assertEqual(first.result.read_bytes(), b'keep')
+        self.assertFalse(list(self.folder.glob('*animated*')))
+        self.assertFalse(targets(items, 'reviewed'))
+        self.assertIsNone(snapshot([first], self.settings, self.folder,
+                                   automatic=True)[0].review_digest)
+
+    def test_review_digest_covers_dimensions_and_alpha(self):
+        from batch import pixel_digest
+        image = Image.new('RGBA', (16, 32), 'red')
+        original = pixel_digest(image)
+        self.assertEqual(original, pixel_digest(image.copy()))
+        self.assertNotEqual(original, pixel_digest(Image.new('RGBA', (32, 16), 'red')))
+        image.putpixel((15, 31), (255, 0, 0, 0))
+        self.assertNotEqual(original, pixel_digest(image))
