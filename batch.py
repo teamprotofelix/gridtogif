@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
-from guides import Confidence, assess_auto_collage, assess_grid
+from guides import Confidence, assess_auto_collage, assess_grid, assess_unified
 
 from gif_grid import (Collage, MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
                       staged_output, validate_output, write_gif)
@@ -70,7 +70,7 @@ class Job:
     settings: Settings
     folder: Path
     automatic: bool = False
-    collage: bool = False
+    collage: bool | None = False  # None selects unified detection
     review_digest: bytes | None = None
 
 
@@ -129,7 +129,7 @@ def apply_update(item, update):
         item.result = update.result
         if update.job.automatic:
             settings = update.job.settings
-            label = (f'콜라주 {len(settings.measured.boxes)}개 영역' if update.job.collage
+            label = (f'콜라주 {len(settings.measured.boxes)}개 영역' if isinstance(settings.measured, Collage)
                      else f'{settings.rows}행 × {settings.cols}열')
             item.auto_note = f'자동 저장 완료 · {label} · {update.result.name}'
         else:
@@ -253,7 +253,8 @@ def process(job, notify):
             if job.automatic:
                 # Analyze and encode the same decoded pixels, even if the file
                 # is replaced while this job is running.
-                assessment = assess_auto_collage(image) if job.collage else assess_grid(image)
+                detect = {None: assess_unified, True: assess_auto_collage, False: assess_grid}
+                assessment = detect[job.collage](image)
                 if assessment.confidence is not Confidence.HIGH or assessment.grid is None:
                     return Update(job, assessment.confidence.value, cause=assessment.reason)
                 grid = assessment.grid

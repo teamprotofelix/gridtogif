@@ -24,11 +24,13 @@ def _spans(values, limit):
     if not 2 <= len(values) <= 12:
         raise ValueError
     spans = tuple(_coordinates(pair, 2) for pair in values)
-    previous = -1
+    previous = 0
     for start, end in spans:
-        if not previous < start < end <= limit or end-start != spans[0][1]-spans[0][0]:
+        if not previous <= start < end <= limit:
             raise ValueError
         previous = end
+    if not MeasuredGrid.near_equal(spans):
+        raise ValueError
     return spans
 
 

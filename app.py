@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import Collage, grid_layout, load_image, save_gif, single_destination
 from collage_editor import CollageEditor
-from guides import Assessment, Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
+from guides import Assessment, Confidence, assess_collage, assess_grid, assess_unified, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
                    recovery_jobs, review_note, run_jobs, snapshot, targets)
@@ -26,6 +26,10 @@ PANEL = '#202938'
 FG = '#e9eef7'
 MUTED = '#aab9cc'
 ACCENT = '#69c4f5'
+
+
+DETECTION_NAMES = {None: '자동 판단', False: '일반 격자', True: '콜라주'}
+DETECTION_MODES = {name: mode for mode, name in DETECTION_NAMES.items()}
 
 
 class GridDialog(simpledialog.Dialog):
@@ -59,8 +63,8 @@ class GridDialog(simpledialog.Dialog):
         self.grid_label.pack(side='left')
         self.show_dimensions()
         if self.image is not None or self.review_job:
-            self.auto_btn = ttk.Button(grid, text='행·열 자동 인식', width=-1,
-                                       command=lambda: self.analyze(auto=True))
+            self.auto_btn = ttk.Button(grid, text='통합 인식', width=-1,
+                                       command=lambda: self.analyze(auto=True, collage=None))
             self.auto_btn.pack(side='right')
             self.collage_btn = ttk.Button(grid, text='콜라주 인식', width=-1,
                                           command=lambda: self.analyze(auto=True, collage=True))
@@ -275,6 +279,8 @@ class GridDialog(simpledialog.Dialog):
                 digest = pixel_digest(pixels) if reload_source else None
                 if keep_override:
                     candidate = None
+                elif collage is None:
+                    candidate = assess_unified(pixels)
                 elif collage:
                     candidate = assess_collage(pixels)
                 else:
@@ -373,7 +379,7 @@ class GridDialog(simpledialog.Dialog):
             self.advance_var = tk.BooleanVar(self, False)
             ttk.Checkbutton(row, text='적용 후 다음 검토', variable=self.advance_var).pack(side='left', padx=8)
         if self.review_job:
-            mode = '콜라주' if self.review_job.collage else '격자'
+            mode = DETECTION_NAMES[self.review_job.collage]
             self.title(f'{mode} 검토 · {self.item.path.name}')
             self.analyze(auto=True, collage=self.review_job.collage, reload_source=True)
 
@@ -548,9 +554,11 @@ class App:
         ttk.Label(output, text='JPG 품질').pack(side='left')
         self.quality_spin = self.spin(output, 'quality', 1, 100, width=4)
         self.quality_spin.pack(side='left', padx=6)
-        self.auto_collage = tk.BooleanVar(self.root, False)
-        self.collage_toggle = ttk.Checkbutton(output, text='콜라주 자동 인식', variable=self.auto_collage)
-        self.collage_toggle.pack(side='right')
+        self.detection = tk.StringVar(self.root, DETECTION_NAMES[None])
+        self.detection_combo = ttk.Combobox(output, textvariable=self.detection, state='readonly',
+                                            values=list(DETECTION_NAMES.values()), width=10)
+        self.detection_combo.pack(side='right')
+        ttk.Label(output, text='자동 저장 인식').pack(side='right', padx=4)
         self.output_hint = ttk.Label(output, style='Muted.TLabel', width=1)
         self.output_hint.pack(side='left', fill='x', expand=True, padx=6)
 
@@ -980,7 +988,7 @@ class App:
             self.reverse.set(False)
             self.pingpong.set(False)
             self.trim.set(True)
-            self.auto_collage.set(False)
+            self.detection.set(DETECTION_NAMES[None])
             self.mode.set('재생' if self.compact else '나란히')
             self.show_mode()
         self.notice.configure(text='새 작업 준비' if reset else '목록 비움 · 설정 유지')
@@ -1062,7 +1070,7 @@ class App:
         else:
             self.review_btn.pack_forget()
             self.list_title.pack(side='left')
-        self.collage_toggle.configure(state='disabled' if self.busy else 'normal')
+        self.detection_combo.configure(state='disabled' if self.busy else 'readonly')
         self.auto_save_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
         self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
@@ -1319,7 +1327,7 @@ class App:
         folder = self.choose_folder(items)
         if folder:
             self.start_batch(snapshot(items, settings, folder, automatic=True,
-                                      collage=self.auto_collage.get()))
+                                      collage=DETECTION_MODES[self.detection.get()]))
 
     def auto_save(self):
         if self.busy or not self.current:
@@ -1330,7 +1338,7 @@ class App:
         item = self.work.items[selection[0]]
         try:
             job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent,
-                      automatic=True, collage=self.auto_collage.get())
+                      automatic=True, collage=DETECTION_MODES[self.detection.get()])
         except ValueError as exc:
             messagebox.showerror('저장 설정 오류', str(exc))
             return
