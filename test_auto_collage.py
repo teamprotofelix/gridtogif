@@ -79,3 +79,29 @@ class AutoCollageTests(unittest.TestCase):
         from evaluate_collage import verify_export
         self.assertEqual(verify_export(collage('#663399').convert('RGB'), BOXES), '완료')
         self.assertEqual(verify_export(Image.new('RGB', (60, 60), 'blue'), ()), '보류')
+
+    def test_framed_pair_and_vertical_strip(self):
+        from evaluate_collage import verify_export
+        for boxes in [((3, 4, 55, 97), (60, 4, 117, 97)),
+                      ((2, 3, 118, 23), (2, 26, 118, 57), (2, 62, 118, 96))]:
+            for bg in ('white', 'black', '#6953a7'):
+                with self.subTest(boxes=boxes, bg=bg):
+                    image = Image.new('RGB', (120, 100), bg)
+                    for box, color in zip(boxes, ('red', 'blue', 'orange')):
+                        image.paste(color, box)
+                    self.assertEqual(verify_export(image, boxes), '완료')
+
+    def test_strip_without_full_frame_or_with_ambiguous_gap_requires_review(self):
+        for left, top, gap in [(0, 4, 4), (3, 1, 4), (3, 4, 2)]:
+            image = Image.new('RGB', (120, 100), 'white')
+            image.paste('blue', (left, top, 60, 96))
+            image.paste('red', (60+gap, top, 117, 96))
+            self.assertEqual(assess_auto_collage(image).confidence, Confidence.REVIEW)
+
+    def test_colour_contrast_uses_observed_background(self):
+        image = collage('#808080')
+        # Similar luma, but a visible red-green difference from the flat grey.
+        image.paste((180, 104, 128), BOXES[0])
+        self.assertEqual(assess_auto_collage(image).confidence, Confidence.HIGH)
+        image.paste((155, 116, 128), BOXES[0])
+        self.assertNotEqual(assess_auto_collage(image).confidence, Confidence.HIGH)

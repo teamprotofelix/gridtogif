@@ -563,7 +563,9 @@ class App:
         side.pack(side='left', fill='both', padx=(0, 10))
         tools = ttk.Frame(side)
         tools.pack(fill='x', pady=(0, 6))
-        ttk.Label(tools, text='작업 목록', foreground=ACCENT).pack(side='left')
+        self.list_title = ttk.Label(tools, text='작업 목록', foreground=ACCENT)
+        self.list_title.pack(side='left')
+        self.review_btn = ttk.Button(tools, width=-1, command=self.next_review)
         for text, checked in [('전체 해제', False), ('전체 체크', True)]:
             ttk.Button(tools, text=text, width=-1, command=lambda v=checked: self.check_all(v)
                        ).pack(side='right', padx=2)
@@ -736,6 +738,16 @@ class App:
         self.trim.set(preset.trim)
         self.notice.configure(text='적용 완료' if self.compact else f'적용 · {name}')
 
+    def next_review(self):
+        if self.busy:
+            return
+        key = self.work.next_review(self.current)
+        if key:
+            self.tree.selection_set(key)
+            self.tree.focus(key)
+            self.tree.see(key)
+            self.preview_selected()
+
     def adjust_current(self):
         if self.busy or not self.current:
             return
@@ -873,6 +885,14 @@ class App:
         self.update_controls()
 
     def update_controls(self):
+        pending = len(self.work.pending_reviews)
+        if pending:
+            self.list_title.pack_forget()
+            self.review_btn.configure(text=f'다음 검토 {pending}', state='disabled' if self.busy else 'normal')
+            self.review_btn.pack(side='left')
+        else:
+            self.review_btn.pack_forget()
+            self.list_title.pack(side='left')
         self.collage_toggle.configure(state='disabled' if self.busy else 'normal')
         self.auto_save_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)

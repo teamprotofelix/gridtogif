@@ -401,8 +401,23 @@ def assess_collage(image):
                       Collage(image.size, boxes))
 
 
+def _framed_strip(size, boxes):
+    """Require matching transverse edges, a complete frame and clear gutters."""
+    for axis in (0, 1):
+        cross = 1-axis
+        edges = {(box[cross], box[cross+2]) for box in boxes}
+        if len(edges) != 1:
+            continue
+        start, end = edges.pop()
+        spans = sorted((box[axis], box[axis+2]) for box in boxes)
+        margins = (start, size[cross]-end, spans[0][0], size[axis]-spans[-1][1])
+        if min(margins) >= 2 and all(b[0]-a[1] >= 3 for a, b in zip(spans, spans[1:])):
+            return True
+    return False
+
+
 def assess_auto_collage(image):
-    """Only promote proposals with strong evidence on both axes to unattended export."""
+    """Promote only well-supported two-axis layouts or fully framed strips."""
     proposal = assess_collage(image)
     if not proposal.grid:
         return proposal
@@ -414,8 +429,9 @@ def assess_auto_collage(image):
 
     cuts_across_both_axes = all(max(box[i] for box in boxes) >= min(box[i+2] for box in boxes)
                                 for i in (0, 1))
-    if len(boxes) < 3 or not cuts_across_both_axes:
-        return review('한 방향으로만 나뉜 사진은 경계를 직접 확인하세요.')
+    strip = len(boxes) < 3 or not cuts_across_both_axes
+    if strip and not _framed_strip(image.size, boxes):
+        return review('한 줄 배열의 외곽과 사진 간격을 직접 확인하세요.')
     area = sum((r-x)*(b-y) for x, y, r, b in boxes)
     if area < image.width*image.height*.65:
         return review('제외되는 면적이 커서 사진 누락 여부를 확인해야 합니다.')
@@ -443,9 +459,13 @@ def assess_auto_collage(image):
         # Keep photo colours with similar luminance to the divider (e.g.
         # saturated blue on black). Allow JPEG colour bleed in the gutter.
         for band, value, (low, high) in zip('RGB', stats.median, stats.extrema):
-            if max(value-low, high-value) > 72:
+            spread = max(value-low, high-value)
+            if spread > 72:
                 return review('여백의 색상이 일정하지 않습니다.')
-            contrast = image.getchannel(band).point(lambda v: 255 if abs(v-value) > 72 else 0)
+            # A flat separator needs less colour tolerance than a JPEG edge.
+            # Keep the entire measured background range out of the content.
+            threshold = min(72, max(30, spread+12))
+            contrast = image.getchannel(band).point(lambda v: 255 if abs(v-value) > threshold else 0)
             content = ImageChops.lighter(content, contrast)
 
     # Reject weak edges and nearly complete dividers left inside a proposed
@@ -454,7 +474,7 @@ def assess_auto_collage(image):
         with content.crop((x, y, r, b)) as tile:
             for size in ((1, tile.height), (tile.width, 1)):
                 profile = tile.resize(size, Image.Resampling.BOX).tobytes()
-                if min(profile[0], profile[-1]) < 153:
+                if min(profile[0], profile[-1]) < (204 if strip else 153):
                     return review('사진 가장자리와 여백의 대비가 부족합니다.')
                 if min(profile) < 26:
                     return review('영역 안에 추가 구분선이 의심됩니다.')
