@@ -41,6 +41,69 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(self.app.status['text'])
 
+    def test_manual_gif_after_auto_hold(self):
+        app = self.app
+        image = Image.new('RGB', (64, 64))
+        image.putdata([(x*3, y*3, 90) for y in range(64) for x in range(64)])
+        image.save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        item = app.work.items[app.current]
+        self.assertIn(item.state, ('보류', '확인 필요'))
+        app.preset(2, 2)
+        app.vars['outer'].set('2')
+        app.vars['gutter'].set('4')
+        self.wait_preview()
+        dest = self.folder / 'manual.gif'
+        with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+                patch('app.messagebox.showinfo'), patch('app.messagebox.showerror'):
+            app.manual_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(item.state, '완료')
+        with Image.open(dest) as gif:
+            self.assertEqual((gif.n_frames, gif.size), (4, (28, 28)))
+
+    def test_manual_photos_only_highlighted_pending_row(self):
+        app = self.app
+        app.add_files(self.paths)
+        app.vars['output'].set('개별 사진')
+        self.wait_preview()
+        first, second = app.work.items.values()
+        first.state = '확인 필요'
+        first.checked = False
+        app.update_controls()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.manual_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(len(list(first.result.glob('*.png'))), 9)
+        self.assertEqual(second.state, '대기')
+        self.assertFalse(first.checked)
+
+    def test_reset_scope_and_cancel(self):
+        app = self.app
+        app.add_files(self.paths)
+        app.preset(2, 2)
+        app.auto_collage.set(True)
+        self.wait_preview()
+        with patch.object(self.root, 'report_callback_exception') as errors, \
+                patch('app.messagebox.askyesno', side_effect=[False, True, True]):
+            app.new_project()
+            self.assertEqual(len(app.work.items), 2)
+            app.clear()
+            self.assertFalse(app.work.items)
+            self.assertIsNone(app.image)
+            self.assertEqual(app.vars['rows'].get(), '2')
+            self.assertTrue(app.auto_collage.get())
+            app.add_files(self.paths)
+            app.new_project()
+        self.assertFalse(app.work.items)
+        errors.assert_not_called()
+        self.assertFalse(app.auto_collage.get())
+        self.assertEqual({k: v.get() for k, v in app.vars.items()}, app.defaults)
+        self.assertTrue(all(p.exists() for p in self.paths))
+
     def test_checked_subset_and_single_dialog(self):
         app = self.app
         with patch('app.filedialog.askopenfilenames', return_value=self.paths[:1]):
@@ -79,7 +142,8 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.asksaveasfilename', return_value='') as dialog:
             app.save()
             dialog.assert_called_once()
-        app.clear()
+        with patch('app.messagebox.askyesno', return_value=True):
+            app.clear()
         self.assertTrue(app.save_btn.instate(['disabled']))
         self.assertTrue(all(p.exists() for p in self.paths))
 
@@ -108,12 +172,13 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_core_actions_at_three_scales(self):
         app = self.app
+        app.add_files(self.paths)
         for percent in (100, 125, 150):
             self.root.tk.call('tk', 'scaling', percent / 75)
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
             for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn,
-                           app.auto_save_btn, app.save_btn, app.play_btn, app.output_combo,
+                           app.auto_save_btn, app.manual_btn, app.save_btn, app.play_btn, app.output_combo,
                            app.format_combo, app.quality_spin, app.collage_toggle]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
@@ -196,7 +261,8 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(PreviewCache, 'compute', slow):
             app.add_files(self.paths)
             self.assertTrue(entered.wait(3))
-            app.clear()
+            with patch('app.messagebox.askyesno', return_value=True):
+                app.clear()
             release.set()
             app.worker.close()
             app.worker.thread.join(3)
@@ -828,11 +894,11 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.simpledialog.askstring', return_value='사진용'):
             app.save_current()
         with patch('app.filedialog.askdirectory', return_value=''):
-            app.save_btn.invoke()
+            app.manual_btn.invoke()
         self.assertFalse(app.busy)
         self.assertIsNone(app.work.items[app.current].result)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)),                 patch('app.filedialog.asksaveasfilename') as gif_dialog:
-            app.save_btn.invoke()
+            app.manual_btn.invoke()
             self.wait_batch()
             gif_dialog.assert_not_called()
         item = app.work.items[app.current]

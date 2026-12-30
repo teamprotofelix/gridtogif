@@ -431,10 +431,11 @@ class App:
         self.folder = None
         self.busy = False
         self.events = queue.Queue()
-        self.vars = {k: tk.StringVar(value=v) for k,v in dict(
+        self.defaults = dict(
             rows='3', cols='3', outer='0', gutter='0', duration='200', limit='0',
             output='GIF', photo_format='PNG', quality='95',
-            max_side='0', direction='가로 우선', background='흰색', loop='무한 반복').items()}
+            max_side='0', direction='가로 우선', background='흰색', loop='무한 반복')
+        self.vars = {k: tk.StringVar(value=v) for k,v in self.defaults.items()}
         self.reverse = tk.BooleanVar(value=False)
         self.pingpong = tk.BooleanVar(value=False)
         self.trim = tk.BooleanVar(value=True)
@@ -446,6 +447,10 @@ class App:
         for key in ('output', 'photo_format'):
             self.vars[key].trace_add('write', self.sync_output)
         self.sync_output()
+        self.root.bind('<Control-n>', lambda e: self.new_project())
+        self.root.bind('<Control-s>', lambda e: self.manual_btn.invoke())
+        self.root.bind('<Control-Shift-Delete>', lambda e: self.clear())
+        self.tree.bind('<Delete>', lambda e: self.remove() if not e.state & 5 else None)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self.root.bind('<Destroy>', self.on_destroy, add=True)
         self.poll_job = self.root.after(20, self.poll)
@@ -499,7 +504,7 @@ class App:
         top = ttk.Frame(outer)
         top.pack(fill='x', pady=(0, 8))
         self.actions = []
-        for title, command in [('이미지 추가', self.open_image), ('폴더 추가', self.open_folder),
+        for title, command in [('새 작업', self.new_project), ('이미지 추가', self.open_image), ('폴더 추가', self.open_folder),
                                ('선택 제외', self.remove), ('목록 비우기', self.clear)]:
             button = ttk.Button(top, text=title, command=command, width=-1)
             button.pack(side='left', padx=(0, 6))
@@ -517,8 +522,11 @@ class App:
 
         footer = ttk.Frame(outer)
         footer.pack(side='bottom', fill='x', pady=(8, 0))
-        self.save_btn = ttk.Button(footer, style='Primary.TButton', command=self.save)
-        self.save_btn.pack(side='right')
+        self.save_btn = ttk.Button(footer, width=-1, command=self.save)
+        self.manual_btn = ttk.Button(footer, text='이 파일 수동 저장…', style='Primary.TButton',
+                                     width=-1, command=self.save_selected)
+        self.manual_btn.pack(side='right')
+        self.save_btn.pack(side='right', padx=5)
         self.auto_save_btn = ttk.Button(footer, text='이 파일 자동 저장', width=-1,
                                         command=self.auto_save)
         self.auto_save_btn.pack(side='right', padx=(0, 6))
@@ -594,10 +602,10 @@ class App:
         ttk.Checkbutton(line,text='역순',variable=self.reverse).pack(side='left')
         ttk.Checkbutton(line,text='왕복',variable=self.pingpong).pack(side='left',padx=6)
         line = ttk.Frame(anim); line.pack(fill='x',pady=(0,6))
-        ttk.Label(line,text='프레임 수').pack(side='left'); self.spin(line,'limit',0,144,width=3).pack(side='left',padx=(5,5))
+        ttk.Label(line,text='사용 장수').pack(side='left'); self.spin(line,'limit',0,144,width=3).pack(side='left',padx=(5,5))
         ttk.Label(line,text='최대 변').pack(side='left',padx=(10,0)); self.spin(line,'max_side',0,8192,64).pack(side='left',padx=5)
         line = ttk.Frame(anim); line.pack(fill='x')
-        ttk.Label(line,text='0=전체·원본 / 배경',style='Muted.TLabel').pack(side='left',padx=(0,8))
+        ttk.Label(line,text='0 = 전체 사용 / 원본 크기    배경',style='Muted.TLabel').pack(side='left',padx=(0,8))
         self.combo(line,'background',['흰색','검정색'],7).pack(side='left')
         self.field_error = ttk.Label(opts, foreground='#ffb995')
         self.field_error.grid(row=1, column=0, columnspan=2, sticky='w')
@@ -947,11 +955,35 @@ class App:
             del self.work.items[self.current]
             self.update_list(key)
 
-    def clear(self):
-        if not self.busy:
-            self.work.items.clear()
-            self.notice.configure(text='')
-            self.update_list()
+    def new_project(self):
+        self.clear(reset=True)
+
+    def clear(self, *, reset=False):
+        if self.busy:
+            return
+        title = '새 작업' if reset else '목록 비우기'
+        effect = '분할과 출력 설정도 초기화합니다.' if reset else '공통 설정은 유지합니다.'
+        if self.work.items and not messagebox.askyesno(
+                title, f'목록 {len(self.work.items)}장과 파일별 보정, 검토 및 복구 정보를 지울까요?\n'
+                       f'{effect} 원본과 저장된 파일은 유지합니다.', parent=self.root):
+            return
+        self.work.items.clear()
+        self.update_list()
+        self.summary.configure(text='')
+        self.frame_status.configure(text='')
+        self.bar.configure(value=0)
+        self.request = None
+        self.single_item = None
+        if reset:
+            for key, value in self.defaults.items():
+                self.vars[key].set(value)
+            self.reverse.set(False)
+            self.pingpong.set(False)
+            self.trim.set(True)
+            self.auto_collage.set(False)
+            self.mode.set('재생' if self.compact else '나란히')
+            self.show_mode()
+        self.notice.configure(text='새 작업 준비' if reset else '목록 비움 · 설정 유지')
 
     def update_list(self, key=None):
         self.tree.delete(*self.tree.get_children())
@@ -1035,7 +1067,14 @@ class App:
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
         self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
                                   text='100% · 이 파일만 조정' if self.image is not None else '이 파일만 조정')
+        if not self.busy:
+            self.manual_btn.configure(text='이 파일 수동 저장…')
+        self.manual_btn.configure(state='normal' if ready and self.layout and not self.busy else 'disabled')
         total = len(self.work.items)
+        if total < 2:
+            self.save_btn.pack_forget()
+        elif not self.save_btn.winfo_manager():
+            self.save_btn.pack(side='right', after=self.manual_btn, padx=5)
         checked = len(self.work.checked)
         self.auto_batch_btn.configure(text=f'체크 {checked}장 자동 저장…',
                                       state='normal' if checked and not self.busy else 'disabled')
@@ -1058,19 +1097,19 @@ class App:
         self.folder_btn.configure(state='normal' if self.folder else 'disabled')
         if not self.busy:
             self.destination.configure(text=str(self.folder or ''))
-        self.count.configure(text=f'선택 {checked}/{total}장 · 오류 {errors}장')
+        self.count.configure(text=f'체크 {checked}/{total}장 · 오류 {errors}장')
         for index, button in enumerate(self.actions):
-            button.configure(state='disabled' if self.busy or (index >= 2 and not total) else 'normal')
+            button.configure(state='disabled' if self.busy or (index >= 3 and not total) else 'normal')
         if self.busy:
             self.save_btn.configure(state='disabled')
             return
-        enabled = new if total > 1 else checked and self.layout and not pending
+        enabled = total > 1 and new
         if not total:
             self.progress.pack_forget()
             self.folder = None
             self.folder_btn.configure(state='disabled')
             self.destination.configure(text='')
-        label = f'신규 {len(new)}장 저장…' if total > 1 else self.vars['output'].get() + ' 저장…'
+        label = f'신규 {len(new)}장 저장…'
         self.save_btn.configure(text=label, state='normal' if enabled else 'disabled')
 
     def preview_selected(self, event=None):
@@ -1349,22 +1388,36 @@ class App:
     def save(self):
         if self.busy or not self.work.checked:
             return
-        if len(self.work.items) == 1 and self.work.pending_reviews:
+        if len(self.work.items) == 1:
+            return self.save_selected()
+        items = targets(self.work.items.values(), 'new')
+        if items:
+            try:
+                settings = self.settings()
+            except ValueError as exc:
+                messagebox.showerror('설정 오류', str(exc))
+                return
+            folder = self.choose_folder(items)
+            if folder:
+                self.start_batch(snapshot(items, settings, folder))
+
+    def save_selected(self):
+        if self.busy or not self.current or self.image is None:
             return
+        item = self.work.items[self.current]
         try:
-            settings = self.settings()
-            if len(self.work.items) > 1 or settings.output != 'gif':
-                items = (targets(self.work.items.values(), 'new')
-                         if len(self.work.items) > 1 else self.work.checked)
-                if items:
-                    folder = self.choose_folder(items)
-                    if folder:
-                        self.start_batch(snapshot(items, settings, folder))
-                return
-            if self.image is None:
-                return
-            settings = self.work.checked[0].effective(settings)
+            common = self.settings()
+            settings = item.effective(common)
             layout, order = settings.plan(self.image)
+            digest = item.review_digest
+            if digest is None and item.state in ('보류', '확인 필요'):
+                # Auto detection reads the file again and may have seen newer pixels.
+                digest = pixel_digest(self.image)
+            if settings.output != 'gif':
+                folder = self.choose_folder([item])
+                if folder:
+                    self.start_batch((Job(item.id, item.path, settings, folder, review_digest=digest),))
+                return
         except ValueError as exc:
             messagebox.showerror('설정 오류', str(exc))
             return
@@ -1383,7 +1436,7 @@ class App:
             return
         if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{dest}\n기존 파일을 교체할까요?'):
             return
-        self.single_item = self.work.checked[0]
+        self.single_item = item
         self.single_item.auto_note = ''
         self.single_item.job = None
         self.single_item.state = '처리 중'
@@ -1392,10 +1445,10 @@ class App:
         self.progress.pack_forget()
         self.busy = True
         self.update_controls()
-        self.save_btn.configure(text='GIF 제작 중…')
+        self.manual_btn.configure(text='GIF 제작 중…')
         image = self.image
         job = Job(self.single_item.id, self.single_item.path, settings, dest.parent,
-                  review_digest=self.single_item.review_digest)
+                  review_digest=digest)
 
         def worker():
             try:
@@ -1623,7 +1676,7 @@ class App:
                     self.update_controls()
                     self.notice.configure(text='원본 변경 · 다시 검토하세요.')
                     continue
-                if event[0]=='progress': self.save_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
+                if event[0]=='progress': self.manual_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
                 else:
                     self.busy = False
                     item = self.single_item

@@ -140,7 +140,10 @@ def apply_update(item, update):
 
 def review_note(update):
     action = '이 파일만 조정 → 콜라주 인식 또는 영역 편집' if update.job.collage else '이 파일만 조정'
-    return f'{update.state} · {update.cause}\n{action}에서 경계를 확인하고 적용한 뒤 일반 저장을 이용하세요.'
+    if not update.job.automatic:
+        return f'{update.state} · {update.cause}\n{action}에서 경계를 다시 적용하세요.'
+    return (f'{update.state} · {update.cause}\n미리보기 확인 후 이 파일 수동 저장… '
+            f'또는 {action}을 선택하세요.')
 
 
 def explain_failure(stage, exc):
