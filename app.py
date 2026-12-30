@@ -16,6 +16,7 @@ from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
                    recovery_jobs, review_note, run_jobs, snapshot, targets)
 from worklist import GridOverride, WorkList, folder_images
+from review_files import SUFFIX, match_reviews, save_reviews
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
 OUTPUTS = {'GIF': 'gif', '개별 사진': 'photos', 'GIF + 사진': 'both'}
@@ -725,11 +726,89 @@ class App:
             self.notice.configure(text='프리셋 읽기 실패')
             self.preset_menu.add_command(label='읽기 오류 확인…',
                                          command=lambda error=exc: self.preset_error(error))
-            return
-        if not self.presets:
-            self.preset_menu.add_command(label='저장된 프리셋 없음', state='disabled')
+        else:
+            if not self.presets:
+                self.preset_menu.add_command(label='저장된 프리셋 없음', state='disabled')
         for name in sorted(self.presets, key=str.casefold):
             self.preset_menu.add_command(label=name, command=lambda n=name: self.apply_preset(n))
+
+        self.preset_menu.add_separator()
+        self.preset_menu.add_command(label='검토 정보 저장…', command=self.export_reviews)
+        self.preset_menu.add_command(label='검토 정보 불러오기…', command=self.import_reviews)
+
+    def export_reviews(self):
+        if self.busy:
+            return
+        items = [item for item in self.work.checked if item.state in ('대기', '완료')
+                 and item.override and item.review_digest is not None]
+        if not items:
+            messagebox.showinfo('검토 정보 저장', '검토를 마친 파일을 체크하세요.')
+            return
+        selected = filedialog.asksaveasfilename(title='검토 정보 저장', defaultextension=SUFFIX,
+                                                filetypes=[('Grid to GIF 검토 정보', '*'+SUFFIX)],
+                                                confirmoverwrite=False)
+        if not selected:
+            return
+        path = Path(selected)
+        if not path.name.lower().endswith(SUFFIX):
+            path = Path(selected+SUFFIX)
+        try:
+            if path.exists() and not messagebox.askyesno('검토 정보 교체', f'{path} 파일을 교체할까요?'):
+                return
+            count = save_reviews(path, items)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('검토 정보 저장 실패', str(exc))
+            return
+        self.notice.configure(text=f'검토 정보 {count}건 저장')
+
+    def import_reviews(self):
+        if self.busy:
+            return
+        sources = [(item.id, item.path) for item in self.work.checked
+                   if item.state == '대기' and item.override is None and item.job is None]
+        if not sources:
+            messagebox.showinfo('검토 정보 불러오기', '파일별 보정이 없는 대기 파일을 체크하세요.')
+            return
+        selected = filedialog.askopenfilename(title='검토 정보 불러오기',
+                                               filetypes=[('Grid to GIF 검토 정보', '*'+SUFFIX)])
+        if not selected:
+            return
+        self.busy = True
+        self.update_controls()
+        self.notice.configure(text='검토 정보 확인 중…')
+        events = self.events
+
+        def worker():
+            try:
+                matches, failed = match_reviews(Path(selected), sources)
+                events.put(('reviews', matches, len(sources), failed, None))
+            except Exception as exc:
+                events.put(('reviews', {}, len(sources), 0, str(exc) or type(exc).__name__))
+
+        try:
+            threading.Thread(target=worker, name='review-import', daemon=True).start()
+        except RuntimeError as exc:
+            self.finish_import({}, len(sources), 0, str(exc))
+
+    def finish_import(self, matches, total, failed, error):
+        self.busy = False
+        if error:
+            self.notice.configure(text='검토 정보 불러오기 실패')
+            self.update_controls()
+            messagebox.showerror('검토 정보 불러오기 실패', error)
+            return
+        for key, (grid, digest) in matches.items():
+            item = self.work.items[key]
+            item.override, item.review_digest = grid, digest
+            self.render(item)
+        if self.current in matches:
+            self.worker.invalidate(clear=True)
+            self.preview_selected()
+        self.update_controls()
+        self.notice.configure(text=f'검토 정보 {len(matches)}건 복원')
+        messagebox.showinfo('검토 정보 불러오기',
+                            f'복원 {len(matches)}장 · 이름 또는 이미지 불일치 {total-len(matches)-failed}장'
+                            f' · 읽기 또는 경계 오류 {failed}장')
 
     def preset_error(self, error):
         messagebox.showerror('프리셋 파일 오류',
@@ -1527,6 +1606,9 @@ class App:
                 event=self.events.get_nowait()
                 if isinstance(event, Update):
                     self.batch_event(event)
+                    continue
+                if event[0] == 'reviews':
+                    self.finish_import(*event[1:])
                     continue
                 if event[0] == 'auto':
                     self.auto_event(event[1])
