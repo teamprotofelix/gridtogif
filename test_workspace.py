@@ -1215,3 +1215,74 @@ class WorkspaceTests(unittest.TestCase):
             approval.assert_called_once()
         self.assertNotEqual(old, item.review_digest)
         self.assertEqual(item.state, '대기')
+
+    def test_review_file_after_restart_preserves_checked_selection(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        broken_sheet(4).save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.inspect_pending(lambda d: d.ok())
+        self.wait_preview()
+        original = app.work.items[app.current]
+        path = self.folder / 'review.gridreview.json'
+        with patch('app.filedialog.asksaveasfilename', return_value=str(path)):
+            app.export_reviews()
+        self.assertTrue(path.exists())
+        app = self.restart()
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        app.vars['output'].set('개별 사진')
+        with patch('app.filedialog.askopenfilename', return_value=str(path)), \
+                patch('app.messagebox.showinfo') as info:
+            app.import_reviews()
+            self.assertTrue(app.busy)
+            self.wait_batch()
+            self.assertIn('복원 1장', info.call_args.args[1])
+        self.wait_preview()
+        self.assertEqual(first.override, original.override)
+        self.assertEqual(first.review_digest, original.review_digest)
+        self.assertIsNone(second.override)
+        self.assertEqual(app.work.checked, [first, second])
+        self.assertEqual(app.vars['output'].get(), '개별 사진')
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.reviewed_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(len(list(first.result.glob('*.png'))), 12)
+        self.assertIsNone(second.result)
+
+    def test_review_import_skips_unchecked_and_existing_edits(self):
+        from batch import pixel_digest
+        from gif_grid import load_image
+        from review_files import save_reviews
+        from worklist import GridOverride, Item
+        app = self.app
+        third = self.folder / 'third.png'
+        Image.new('RGB', (30, 30), 'yellow').save(third)
+        paths = [*self.paths, third]
+        records = []
+        for source in paths:
+            with load_image(source) as image:
+                records.append(Item(source, override=GridOverride(1, 2, 2, 2),
+                                    review_digest=pixel_digest(image)))
+        path = self.folder / 'review.gridreview.json'
+        save_reviews(path, records)
+        app.add_files(paths)
+        self.wait_preview()
+        first, second, last = app.work.items.values()
+        first.override = GridOverride(0, 1, 3, 3)
+        second.checked = False
+        with patch('app.filedialog.askopenfilename', return_value=str(path)), \
+                patch('app.messagebox.showinfo'):
+            app.import_reviews()
+            self.wait_batch()
+        self.assertEqual(first.override, GridOverride(0, 1, 3, 3))
+        self.assertIsNone(first.review_digest)
+        self.assertFalse(second.checked)
+        self.assertIsNone(second.override)
+        self.assertEqual(last.override, records[-1].override)
+        self.assertEqual(last.review_digest, records[-1].review_digest)
