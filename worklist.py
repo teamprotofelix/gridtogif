@@ -65,6 +65,17 @@ class WorkList:
     def checked(self):
         return [item for item in self.items.values() if item.checked]
 
+    @property
+    def pending_reviews(self):
+        return [item.id for item in self.items.values() if item.state in ('확인 필요', '보류')]
+
+    def next_review(self, current):
+        """Cycle through pending batch rows without changing the export selection."""
+        keys = list(self.items)
+        start = keys.index(current)+1 if current in self.items else 0
+        pending = set(self.pending_reviews)
+        return next((key for key in keys[start:]+keys[:start] if key in pending), None)
+
     def add(self, paths):
         known = {item.path for item in self.items.values()}
         added = duplicates = 0

@@ -17,6 +17,12 @@ LAYOUTS = (
 )
 
 
+STRIPS = (
+    ((3, 4, 220, 504), (226, 4, 550, 504)),
+    ((3, 4, 550, 136), (3, 141, 550, 320), (3, 328, 550, 504)),
+)
+
+
 def verify_export(image, boxes):
     """Run the real automatic exporter and compare output to known source rectangles."""
     with TemporaryDirectory() as tmp:
@@ -52,14 +58,14 @@ def verify_export(image, boxes):
         return update.state
 
 
-def evaluate(paths, *, coloured=False, automatic=False):
+def evaluate(paths, *, coloured=False, automatic=False, strips=False):
     counts = Counter()
     for path in paths:
         with Image.open(path) as source:
             photo = source.convert('RGB')
         if automatic:
             counts['original', verify_export(photo, ())] += 1
-        for boxes in LAYOUTS:
+        for boxes in (STRIPS if strips else LAYOUTS):
             backgrounds = ('#6953a7', '#6b8097') if coloured else ('white', 'black')
             for background in backgrounds:
                 sheet = Image.new('RGB', (556, 510), background)
@@ -83,5 +89,6 @@ if __name__ == '__main__':
     parser.add_argument('photos', nargs='+')
     parser.add_argument('--coloured', action='store_true', help='Use purple and blue-grey borders')
     parser.add_argument('--automatic', action='store_true', help='Verify GIF and PNG automatic output')
+    parser.add_argument('--strips', action='store_true', help='Check framed horizontal pairs and vertical triples')
     args = parser.parse_args()
-    print(evaluate(args.photos, coloured=args.coloured, automatic=args.automatic))
+    print(evaluate(args.photos, coloured=args.coloured, automatic=args.automatic, strips=args.strips))

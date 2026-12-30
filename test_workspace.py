@@ -1002,3 +1002,33 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(second.state, '보류')
         self.assertIn('영역 편집', second.auto_note)
         self.assertIsNone(second.result)
+
+    def test_next_review_cycles_without_changing_checks(self):
+        from worklist import GridOverride
+        app = self.app
+        other = self.folder / 'done.png'
+        Image.new('RGB', (60, 60), 'green').save(other)
+        app.add_files([self.paths[0], other, self.paths[1]])
+        self.wait_preview()
+        first, done, last = app.work.items.values()
+        first.state = '확인 필요'
+        done.state = '완료'
+        last.checked = False
+        last.state = '보류'
+        app.update_controls()
+        self.root.update()
+        self.assertTrue(app.review_btn.winfo_ismapped())
+        for item in (last, first):
+            app.review_btn.invoke()
+            self.wait_preview()
+            self.assertEqual(app.current, item.id)
+            self.assertEqual(app.work.checked, [first, done])
+            with patch('app.GridDialog') as dialog:
+                dialog.return_value.restore = False
+                dialog.return_value.result = GridOverride(0, 1)
+                app.adjust_current()
+            self.assertEqual(item.state, '대기')
+        self.root.update()
+        self.assertFalse(app.review_btn.winfo_ismapped())
+        self.assertTrue(app.list_title.winfo_ismapped())
+        self.assertEqual(done.state, '완료')
