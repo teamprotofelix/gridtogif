@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
-from gif_grid import Collage, grid_layout, save_gif, single_destination
+from gif_grid import Collage, grid_layout, load_image, save_gif, single_destination
 from collage_editor import CollageEditor
 from guides import Assessment, Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
@@ -28,10 +28,14 @@ ACCENT = '#69c4f5'
 
 
 class GridDialog(simpledialog.Dialog):
-    def __init__(self, parent, item, common, image=None):
+    def __init__(self, parent, item, common, image=None, *, more_reviews=False):
         self.item = item
         self.common = common
-        self.image = image
+        self.review_job = item.job if item.state in ('보류', '확인 필요') else None
+        self.more_reviews = more_reviews
+        self.advance = False
+        # A skipped job may have read newer pixels than the main preview.
+        self.image = None if self.review_job else image
         self.restore = False
         self.point = 0
         self.origin = None
@@ -52,7 +56,7 @@ class GridDialog(simpledialog.Dialog):
         self.grid_label = ttk.Label(grid)
         self.grid_label.pack(side='left')
         self.show_dimensions()
-        if self.image is not None:
+        if self.image is not None or self.review_job:
             self.auto_btn = ttk.Button(grid, text='행·열 자동 인식', width=-1,
                                        command=lambda: self.analyze(auto=True))
             self.auto_btn.pack(side='right')
@@ -72,7 +76,7 @@ class GridDialog(simpledialog.Dialog):
             self.values.append(var)
         self.uniform_btn = ttk.Button(grid, text='균일값으로 전환', width=-1,
                                       command=self.use_uniform)
-        if self.image is not None:
+        if self.image is not None or self.review_job:
             self.build_view(master, controls)
         self.sync_measurement()
         text = f'공통값  {self.common.rows}행 × {self.common.cols}열 · 외곽 {self.common.outer}px · 간격 {self.common.gutter}px'
@@ -190,6 +194,8 @@ class GridDialog(simpledialog.Dialog):
     def redraw(self, *_):
         cv = self.canvas
         cv.delete('all')
+        if self.image is None:
+            return
         try:
             _, layout = self.draft()
         except ValueError:
@@ -240,7 +246,7 @@ class GridDialog(simpledialog.Dialog):
         self.sync_measurement()
         self.show_assessment(assessment)
 
-    def analyze(self, auto=False, collage=False):
+    def analyze(self, auto=False, collage=False, *, reload_source=False):
         if self.analysis_job is not None:
             return
         self.apply_btn.configure(state='disabled')
@@ -249,29 +255,44 @@ class GridDialog(simpledialog.Dialog):
         self.collage_btn.configure(state='disabled')
         self.edit_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
-        self.note.configure(text='격자선 확인 중…')
+        if reload_source:
+            for field in self.inputs:
+                field.configure(state='disabled')
+        self.note.configure(text='원본을 다시 읽고 있습니다…' if reload_source else '격자선 확인 중…')
         before = tuple(var.get() for var in self.values)
         results = queue.SimpleQueue()
         image = self.image
         rows, cols = self.dimensions or (self.common.rows, self.common.cols)
 
+        source = self.item.path
+        keep_override = reload_source and self.item.override is not None
+
         def worker():
             try:
-                if collage:
-                    candidate = assess_collage(image)
+                pixels = load_image(source) if reload_source else image
+                if keep_override:
+                    candidate = None
+                elif collage:
+                    candidate = assess_collage(pixels)
                 else:
-                    candidate = assess_grid(image) if auto else suggest(image, rows, cols)
-                results.put((candidate, None))
+                    candidate = assess_grid(pixels) if auto else suggest(pixels, rows, cols)
+                results.put((pixels, candidate, None))
             except Exception as exc:
-                results.put((None, str(exc) or type(exc).__name__))
+                results.put((None, None, str(exc) or type(exc).__name__))
 
         def receive():
             try:
-                candidate, error = results.get_nowait()
+                pixels, candidate, error = results.get_nowait()
             except queue.Empty:
                 self.analysis_job = self.after(30, receive)
                 return
             self.analysis_job = None
+            if reload_source:
+                if error:
+                    self.note.configure(text=f'원본 검토 실패 · {error}')
+                    return
+                self.image = pixels
+                self.redraw()
             held = self.assessment and self.assessment.confidence is Confidence.HOLD
             self.apply_btn.configure(state='disabled' if held else 'normal')
             self.auto_btn.configure(state='normal')
@@ -281,6 +302,8 @@ class GridDialog(simpledialog.Dialog):
             self.sync_measurement()
             if error:
                 self.note.configure(text=f'분석 실패 · {error}')
+            elif keep_override:
+                self.note.configure(text='기존 파일별 보정을 표시합니다. 필요하면 다시 인식하세요.')
             elif candidate is None:
                 self.note.configure(text='일치하는 격자선이 부족합니다. 수동으로 조정하세요.')
             elif before != tuple(var.get() for var in self.values):
@@ -338,12 +361,21 @@ class GridDialog(simpledialog.Dialog):
         self.apply_btn.pack(side='right', padx=6)
         self.bind('<Return>', self.ok)
         self.bind('<Escape>', self.cancel)
+        if self.more_reviews:
+            self.advance_var = tk.BooleanVar(self, False)
+            ttk.Checkbutton(row, text='적용 후 다음 검토', variable=self.advance_var).pack(side='left', padx=8)
+        if self.review_job:
+            mode = '콜라주' if self.review_job.collage else '격자'
+            self.title(f'{mode} 검토 · {self.item.path.name}')
+            self.analyze(auto=True, collage=self.review_job.collage, reload_source=True)
 
     def reset(self):
         self.restore = True
         self.cancel()
 
     def validate(self):
+        if self.review_job and self.image is None:
+            return False
         if self.analysis_job is not None or self.apply_btn.instate(['disabled']):
             return False
         try:
@@ -357,6 +389,7 @@ class GridDialog(simpledialog.Dialog):
                                            default='no', parent=self):
                     return False
             self.result = values
+            self.advance = self.more_reviews and self.advance_var.get()
         except ValueError:
             messagebox.showerror('보정 오류', '행·열에 맞게 외곽과 간격을 0~2000px로 입력하세요.', parent=self)
             return False
@@ -757,7 +790,9 @@ class App:
         except ValueError as exc:
             messagebox.showerror('설정 오류', str(exc))
             return
-        dialog = GridDialog(self.root, item, common, self.image)
+        pending = self.work.pending_reviews
+        dialog = GridDialog(self.root, item, common, self.image,
+                            more_reviews=item.id in pending and len(pending) > 1)
         if dialog.restore or dialog.result is not None:
             item.override = None if dialog.restore else dialog.result
             if item.state in ('보류', '확인 필요'):
@@ -766,8 +801,14 @@ class App:
                 item.auto_note = ''
                 self.update_controls()
             self.render(item)
-            self.worker.invalidate()
-            self.refresh()
+            if dialog.advance is True and self.work.pending_reviews:
+                self.next_review()
+            else:
+                reviewing = item.id in pending
+                self.worker.invalidate(clear=reviewing)
+                if reviewing:
+                    self.reset_preview()
+                self.refresh()
 
     def preset(self,r,c):
         self.vars['rows'].set(str(r)); self.vars['cols'].set(str(c))
@@ -920,7 +961,7 @@ class App:
         if self.busy:
             self.save_btn.configure(state='disabled')
             return
-        enabled = new if total > 1 else checked and self.layout
+        enabled = new if total > 1 else checked and self.layout and not pending
         if not total:
             self.progress.pack_forget()
             self.folder = None
@@ -1188,13 +1229,15 @@ class App:
             self.bar.configure(maximum=1, value=1)
             message = item.auto_note
         else:
-            # A skipped or failed attempt must not discard an earlier result
-            # or make the item ineligible for manual export or recovery.
+            # Keep earlier output paths and interrupted batch recovery jobs.
             self.bar.configure(maximum=1, value=0)
             reason = update.error or update.cause or '저장 결과를 확인하세요.'
             message = f'자동 저장 {update.state} · {reason.splitlines()[0]}'
             item.auto_note = f'자동 저장 {update.state} · {reason}'
             if update.state in ('보류', '확인 필요'):
+                # Never replace an interrupted or failed batch's recovery snapshot.
+                if not (item.job and item.state in ('미처리', '실패')):
+                    apply_update(item, update)
                 item.auto_note = '자동 저장 ' + review_note(update)
         self.summary.configure(text=message)
         self.render(item)
@@ -1202,6 +1245,8 @@ class App:
 
     def save(self):
         if self.busy or not self.work.checked:
+            return
+        if len(self.work.items) == 1 and self.work.pending_reviews:
             return
         try:
             settings = self.settings()

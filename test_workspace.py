@@ -1032,3 +1032,122 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(app.review_btn.winfo_ismapped())
         self.assertTrue(app.list_title.winfo_ismapped())
         self.assertEqual(done.state, '완료')
+
+    def inspect_pending(self, callback):
+        from app import GridDialog
+        errors = []
+        deadline = time.monotonic() + 5
+
+        def check():
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, GridDialog))
+            if dialog.analysis_job is not None and time.monotonic() < deadline:
+                self.root.after(20, check)
+                return
+            try:
+                self.assertIsNone(dialog.analysis_job)
+                callback(dialog)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                if dialog.winfo_exists():
+                    dialog.cancel()
+
+        self.root.after(90, check)
+        self.app.adjust_btn.invoke()
+        if errors:
+            raise errors[0]
+
+    def test_single_collage_review_uses_fresh_source_and_original_mode(self):
+        from guides import Confidence
+        app = self.app
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        item = app.work.items[app.current]
+        # Replace the source without updating the manual preview.
+        image = Image.new('RGB', (120, 80), 'white')
+        boxes = ((0, 0, 53, 80), (55, 0, 120, 80))
+        image.paste('blue', boxes[0])
+        image.paste('red', boxes[1])
+        image.save(item.path)
+        app.auto_collage.set(True)
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        app.auto_collage.set(False)
+        self.assertEqual(item.state, '확인 필요')
+        self.assertTrue(app.save_btn.instate(['disabled']))
+
+        def inspect(dialog):
+            self.assertEqual(dialog.image.size, image.size)
+            self.assertEqual(dialog.assessment.confidence, Confidence.REVIEW)
+            self.assertEqual(dialog.draft()[1].boxes, boxes)
+            dialog.ok()
+
+        with patch('app.messagebox.askyesno', return_value=False):
+            self.inspect_pending(inspect)
+        self.assertIsNone(item.override)
+        self.assertEqual(app.work.pending_reviews, [item.id])
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.inspect_pending(inspect)
+        self.wait_preview()
+        self.assertEqual(item.state, '대기')
+        self.assertEqual(app.layout.boxes, boxes)
+        self.assertEqual(app.image.size, image.size)
+        self.assertFalse(list(self.folder.rglob('*.gif')))
+
+    def test_batch_review_advance_and_hold(self):
+        from test_confidence import broken_sheet
+        from guides import Confidence
+        app = self.app
+        broken_sheet(4).save(self.paths[0])
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.auto_batch_btn.invoke()
+            self.wait_batch()
+        app.auto_collage.set(True)
+        second.checked = False
+
+        def approve(dialog):
+            self.assertEqual(dialog.dimensions, (6, 2))
+            self.assertEqual(dialog.assessment.confidence, Confidence.REVIEW)
+            dialog.advance_var.set(True)
+            dialog.ok()
+
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.inspect_pending(approve)
+        self.wait_preview()
+        self.assertEqual(app.current, second.id)
+        self.assertEqual(first.state, '대기')
+        self.assertFalse(second.checked)
+
+        def hold(dialog):
+            self.assertEqual(dialog.assessment.confidence, Confidence.HOLD)
+            self.assertFalse(dialog.validate())
+            self.assertTrue(dialog.edit_btn.instate(['!disabled']))
+
+        self.inspect_pending(hold)
+        self.assertEqual(second.state, '보류')
+        self.assertIsNone(second.override)
+
+    def test_review_preserves_override_and_blocks_unreadable_source(self):
+        from worklist import GridOverride
+        app = self.app
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        item = app.work.items[app.current]
+        previous = item.override = GridOverride(1, 2)
+        app.auto_save_btn.invoke()
+        self.wait_batch()
+        self.inspect_pending(lambda d: self.assertEqual(d.draft()[0], previous))
+        self.assertIs(item.override, previous)
+        item.path.write_bytes(b'corrupt')
+
+        def failed(dialog):
+            self.assertIn('원본 검토 실패', dialog.note['text'])
+            self.assertFalse(dialog.validate())
+            self.assertTrue(dialog.edit_btn.instate(['disabled']))
+
+        self.inspect_pending(failed)
+        self.assertIs(item.override, previous)
+        self.assertEqual(item.state, '보류')
