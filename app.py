@@ -13,7 +13,7 @@ from gif_grid import Collage, grid_layout, load_image, save_gif, single_destinat
 from collage_editor import CollageEditor
 from guides import Assessment, Confidence, assess_collage, assess_grid, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
-from batch import (Job, Settings, Update, apply_update, explain_failure, process,
+from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
                    recovery_jobs, review_note, run_jobs, snapshot, targets)
 from worklist import GridOverride, WorkList, folder_images
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
@@ -32,6 +32,7 @@ class GridDialog(simpledialog.Dialog):
         self.item = item
         self.common = common
         self.review_job = item.job if item.state in ('보류', '확인 필요') else None
+        self.review_digest = item.review_digest
         self.more_reviews = more_reviews
         self.advance = False
         # A skipped job may have read newer pixels than the main preview.
@@ -270,19 +271,20 @@ class GridDialog(simpledialog.Dialog):
         def worker():
             try:
                 pixels = load_image(source) if reload_source else image
+                digest = pixel_digest(pixels) if reload_source else None
                 if keep_override:
                     candidate = None
                 elif collage:
                     candidate = assess_collage(pixels)
                 else:
                     candidate = assess_grid(pixels) if auto else suggest(pixels, rows, cols)
-                results.put((pixels, candidate, None))
+                results.put((pixels, candidate, digest, None))
             except Exception as exc:
-                results.put((None, None, str(exc) or type(exc).__name__))
+                results.put((None, None, None, str(exc) or type(exc).__name__))
 
         def receive():
             try:
-                pixels, candidate, error = results.get_nowait()
+                pixels, candidate, digest, error = results.get_nowait()
             except queue.Empty:
                 self.analysis_job = self.after(30, receive)
                 return
@@ -292,6 +294,7 @@ class GridDialog(simpledialog.Dialog):
                     self.note.configure(text=f'원본 검토 실패 · {error}')
                     return
                 self.image = pixels
+                self.review_digest = digest
                 self.redraw()
             held = self.assessment and self.assessment.confidence is Confidence.HOLD
             self.apply_btn.configure(state='disabled' if held else 'normal')
@@ -303,7 +306,11 @@ class GridDialog(simpledialog.Dialog):
             if error:
                 self.note.configure(text=f'분석 실패 · {error}')
             elif keep_override:
-                self.note.configure(text='기존 파일별 보정을 표시합니다. 필요하면 다시 인식하세요.')
+                if self.item.review_digest and self.item.review_digest != digest:
+                    self.show_assessment(Assessment(Confidence.REVIEW,
+                                                    '원본이 변경됐습니다. 기존 경계를 다시 확인하세요.'))
+                else:
+                    self.note.configure(text='기존 파일별 보정을 표시합니다. 필요하면 다시 인식하세요.')
             elif candidate is None:
                 self.note.configure(text='일치하는 격자선이 부족합니다. 수동으로 조정하세요.')
             elif before != tuple(var.get() for var in self.values):
@@ -388,6 +395,9 @@ class GridDialog(simpledialog.Dialog):
                                            '\n잘림 영역을 확인하셨나요? 이 파일에 적용할까요?',
                                            default='no', parent=self):
                     return False
+            # A later common preset must not move a reviewed rectangle.
+            if self.review_digest and not values.measured and values.rows is None:
+                values = replace(values, rows=self.common.rows, cols=self.common.cols)
             self.result = values
             self.advance = self.more_reviews and self.advance_var.get()
         except ValueError:
@@ -547,6 +557,7 @@ class App:
                                    command=self.stop_batch)
         for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
             button.pack(side='left', padx=(0, 5))
+        self.reviewed_btn = ttk.Button(recovery, width=-1, command=self.save_reviewed)
         self.destination = ttk.Label(recovery, style='Muted.TLabel', width=1)
         self.destination.pack(side='left', fill='x', expand=True)
         self.progress = ttk.Frame(outer)
@@ -795,6 +806,10 @@ class App:
                             more_reviews=item.id in pending and len(pending) > 1)
         if dialog.restore or dialog.result is not None:
             item.override = None if dialog.restore else dialog.result
+            if dialog.restore:
+                item.review_digest = None
+            elif item.id in pending:
+                item.review_digest = dialog.review_digest
             if item.state in ('보류', '확인 필요'):
                 item.state = '대기'
                 item.job = None
@@ -874,8 +889,10 @@ class App:
 
     def render(self, item):
         state = '오류' if item.preview_error and item.state == '대기' else item.state
+        if state == '대기' and item.review_digest is not None:
+            state = '검토 완료'
         icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○',
-                '확인 필요': '?', '보류': '–'}.get(state, '…')
+                '확인 필요': '?', '보류': '–', '검토 완료': '✓'}.get(state, '…')
         label = ('[개별] ' if item.override else '') + self.work.label(item)
         self.tree.item(item.id, values=('☑' if item.checked else '☐', label,
                                         f'{icon} {state}', item.size))
@@ -946,6 +963,13 @@ class App:
         errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
         items = self.work.items.values()
         new = targets(items, 'new')
+        reviewed = targets(items, 'reviewed')
+        if not self.busy and any(i.state == '대기' and i.review_digest is not None for i in items):
+            self.reviewed_btn.configure(text=f'검토 완료 {len(reviewed)}장 저장…',
+                                        state='normal' if reviewed else 'disabled')
+            self.reviewed_btn.pack(side='left', before=self.destination, padx=(0, 5))
+        else:
+            self.reviewed_btn.pack_forget()
         resume = targets(items, 'resume')
         retry = targets(items, 'retry')
         for button, group in [(self.resume_btn, resume), (self.retry_btn, retry), (self.all_btn, total)]:
@@ -1290,15 +1314,39 @@ class App:
         self.busy = True
         self.update_controls()
         self.save_btn.configure(text='GIF 제작 중…')
-        image=self.image
+        image = self.image
+        job = Job(self.single_item.id, self.single_item.path, settings, dest.parent,
+                  review_digest=self.single_item.review_digest)
+
         def worker():
             try:
-                result = save_gif(image, layout, order, dest, ms, size, loop, bg,
+                source = load_image(job.path) if job.review_digest is not None else image
+                changed = changed_review(job, source)
+                if changed:
+                    self.events.put(('review_changed', changed))
+                    return
+                export_layout, export_order = settings.plan(source) if job.review_digest else (layout, order)
+                result = save_gif(source, export_layout, export_order, dest, ms, size, loop, bg,
                                   lambda n, t: self.events.put(('progress', n, t)),
                                   overwrite=overwrite)
                 self.events.put(('done',dest,result))
             except Exception as e: self.events.put(('error', explain_failure('write', e)))
         threading.Thread(target=worker,daemon=True).start()
+
+    def save_reviewed(self):
+        if self.busy:
+            return
+        items = targets(self.work.items.values(), 'reviewed')
+        if not items:
+            return
+        try:
+            settings = self.settings()
+        except ValueError as exc:
+            messagebox.showerror('저장 설정 오류', str(exc))
+            return
+        folder = self.choose_folder(items)
+        if folder:
+            self.start_batch(snapshot(items, settings, folder))
 
     def choose_folder(self, items):
         folder = filedialog.askdirectory(title='결과를 저장할 폴더 선택',
@@ -1485,6 +1533,13 @@ class App:
                     continue
                 if event[0] == 'finished':
                     self.finish_batch(event[1])
+                    continue
+                if event[0] == 'review_changed':
+                    self.busy = False
+                    apply_update(self.single_item, event[1])
+                    self.render(self.single_item)
+                    self.update_controls()
+                    self.notice.configure(text='원본 변경 · 다시 검토하세요.')
                     continue
                 if event[0]=='progress': self.save_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
                 else:

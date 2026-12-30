@@ -1,5 +1,6 @@
 """Batch conversion without Tk dependencies."""
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -70,6 +71,7 @@ class Job:
     folder: Path
     automatic: bool = False
     collage: bool = False
+    review_digest: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,8 @@ def targets(items, mode):
     """Recovery follows the original jobs even if checkboxes have changed."""
     if mode == 'all':
         return list(items)
+    if mode == 'reviewed':
+        return [i for i in items if i.checked and i.state == '대기' and i.review_digest is not None]
     if mode == 'new':
         return [i for i in items if i.checked and
                 (i.state == '대기' or (i.state == '실패' and i.job is None))]
@@ -98,7 +102,8 @@ def snapshot(items, settings=None, folder=None, *, automatic=False, collage=Fals
     if settings is None:
         return recovery_jobs(items, folder=folder)
     return tuple(Job(item.id, item.path, settings if automatic else item.effective(settings),
-                     Path(folder) if folder is not None else item.job.folder, automatic, collage)
+                     Path(folder) if folder is not None else item.job.folder, automatic, collage,
+                     None if automatic else item.review_digest)
                  for item in items)
 
 
@@ -108,7 +113,8 @@ def recovery_jobs(items, settings=None, folder=None):
     for item in items:
         job = item.job
         if settings is not None:
-            job = replace(job, settings=settings if job.automatic else item.effective(settings))
+            job = replace(job, settings=settings if job.automatic else item.effective(settings),
+                          review_digest=None if job.automatic else item.review_digest)
         if folder is not None:
             job = replace(job, folder=Path(folder))
         jobs.append(job)
@@ -215,11 +221,31 @@ def _export(job, image, layout, order, notify):
         return _publish_folder(staged, job.folder, stem)
 
 
+def pixel_digest(image):
+    """Fingerprint the exact oriented RGBA pixels without copying the full sheet."""
+    digest = sha256(f'{image.width}x{image.height}:{image.mode}'.encode())
+    step = max(1, 1_048_576 // image.width)
+    for top in range(0, image.height, step):
+        with image.crop((0, top, image.width, min(top+step, image.height))) as strip:
+            digest.update(strip.tobytes())
+    return digest.digest()
+
+
+def changed_review(job, image):
+    if job.review_digest is not None and pixel_digest(image) != job.review_digest:
+        return Update(replace(job, collage=isinstance(job.settings.measured, Collage)),
+                      '확인 필요', cause='검토 후 원본이 변경됐습니다. 경계를 다시 확인하세요.')
+    return None
+
+
 def process(job, notify):
     settings = job.settings
     stage = 'read'
     try:
         with load_image(job.path) as image:
+            changed = changed_review(job, image)
+            if changed:
+                return changed
             stage = 'grid'
             if job.automatic:
                 # Analyze and encode the same decoded pixels, even if the file
