@@ -42,6 +42,7 @@ class Item:
     state: str = '대기'
     job: Job | None = None
     result: Path | None = None
+    photo_paths: tuple[Path, ...] = ()
     error: str = ''
     preview_error: str = ''
     auto_note: str = ''

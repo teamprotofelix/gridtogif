@@ -455,7 +455,7 @@ class App:
             self.vars[key].trace_add('write', self.sync_output)
         self.sync_output()
         self.root.bind('<Control-n>', lambda e: self.sequence.clear(True) if self.composing else self.new_project())
-        self.root.bind('<Control-s>', lambda e: self.sequence.save() if self.composing else self.manual_btn.invoke())
+        self.root.bind('<Control-s>', lambda e: self.sequence.save() if self.composing else self.single_btn.invoke())
         self.root.bind('<Control-Shift-Delete>', lambda e: self.sequence.clear() if self.composing else self.clear())
         self.tree.bind('<Delete>', lambda e: self.remove() if not e.state & 5 else None)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
@@ -517,6 +517,7 @@ class App:
             tab.pack(side='left', fill='x', expand=True, padx=2)
             self.tabs.append(tab)
         self.sequence = SequencePanel(self.root, self.lock_sequence)
+        self.sequence.bind('<Destroy>', lambda e: self.sequence.shutdown())
         outer = self.collage_panel = ttk.Frame(self.root, padding=(16, 8, 16, 10))
         outer.pack(fill='both', expand=True)
         top = ttk.Frame(outer)
@@ -540,16 +541,11 @@ class App:
 
         footer = ttk.Frame(outer)
         footer.pack(side='bottom', fill='x', pady=(8, 0))
-        self.save_btn = ttk.Button(footer, width=-1, command=self.save)
-        self.manual_btn = ttk.Button(footer, text='이 파일 수동 저장…', style='Primary.TButton',
-                                     width=-1, command=self.save_selected)
-        self.manual_btn.pack(side='right')
+        self.single_btn = ttk.Button(footer, text='이 파일 저장', style='Primary.TButton',
+                                     width=-1, command=self.save_one)
+        self.single_btn.pack(side='right')
+        self.save_btn = ttk.Button(footer, width=-1, command=self.save_checked)
         self.save_btn.pack(side='right', padx=5)
-        self.auto_save_btn = ttk.Button(footer, text='이 파일 자동 저장', width=-1,
-                                        command=self.auto_save)
-        self.auto_save_btn.pack(side='right', padx=(0, 6))
-        self.auto_batch_btn = ttk.Button(footer, width=-1, command=self.auto_batch)
-        self.auto_batch_btn.pack(side='right', padx=(0, 6))
         self.count = ttk.Label(footer)
         self.count.pack(side='left')
         self.status = ttk.Label(footer, style='Muted.TLabel', width=1)
@@ -557,11 +553,19 @@ class App:
 
         output = ttk.Frame(outer)
         output.pack(side='bottom', fill='x', pady=(6, 0))
+        self.split_mode = tk.StringVar(self.root, '자동 인식')
+        ttk.Label(output, text='분할 방식', foreground=ACCENT).pack(side='left', padx=(0, 8))
+        self.mode_buttons = []
+        for choice in ('자동 인식', '수동 설정'):
+            button = ttk.Radiobutton(output, text=choice, value=choice, variable=self.split_mode,
+                                     style='Toolbutton', command=self.update_controls)
+            button.pack(side='left', padx=(0, 3))
+            self.mode_buttons.append(button)
         self.detection = tk.StringVar(self.root, DETECTION_NAMES[None])
         self.detection_combo = ttk.Combobox(output, textvariable=self.detection, state='readonly',
                                             values=list(DETECTION_NAMES.values()), width=10)
         self.detection_combo.pack(side='right')
-        ttk.Label(output, text='자동 저장 인식').pack(side='right', padx=4)
+        self.transfer_btn = ttk.Button(output, width=-1, command=self.transfer_photos)
         self.output_hint = ttk.Label(output, style='Muted.TLabel', width=1)
         self.output_hint.pack(side='left', fill='x', expand=True, padx=6)
 
@@ -571,7 +575,6 @@ class App:
                                      command=lambda: self.recover('resume'))
         self.retry_btn = ttk.Button(recovery, text='실패만 재시도', width=-1,
                                     command=lambda: self.recover('retry'))
-        self.all_btn = ttk.Button(recovery, text='전체 재변환', width=-1, command=self.reexport)
         self.folder_btn = ttk.Button(recovery, text='결과 폴더 열기', width=-1, command=self.open_results)
         self.stop_btn = ttk.Button(recovery, text='현재 파일 완료 후 중지', width=-1,
                                    command=self.stop_batch)
@@ -773,6 +776,7 @@ class App:
         self.preset_menu.add_separator()
         self.preset_menu.add_command(label='검토 정보 저장…', command=self.export_reviews)
         self.preset_menu.add_command(label='검토 정보 불러오기…', command=self.import_reviews)
+        self.preset_menu.add_command(label='전체 수동 재변환…', command=self.reexport)
 
     def export_reviews(self):
         if self.busy:
@@ -1011,6 +1015,7 @@ class App:
             self.reverse.set(False)
             self.pingpong.set(False)
             self.trim.set(True)
+            self.split_mode.set('자동 인식')
             self.detection.set(DETECTION_NAMES[None])
             self.mode.set('재생' if self.compact else '나란히')
             self.show_mode()
@@ -1080,6 +1085,16 @@ class App:
     def composing(self):
         return self.task.get() == '묶기'
 
+    def transfer_photos(self):
+        item = self.work.items.get(self.current)
+        if self.busy or not item or not item.photo_paths or item.state != '완료':
+            return
+        self.sequence.transfer(item.photo_paths, self.open_sequence)
+
+    def open_sequence(self):
+        self.task.set('묶기')
+        self.switch_task()
+
     def lock_sequence(self, busy):
         self.busy = busy
         self.update_controls()
@@ -1106,8 +1121,6 @@ class App:
         self.format_combo.configure(state='readonly' if photos else 'disabled')
         self.quality_spin.configure(state='normal' if jpg else 'disabled')
         self.size_hint.configure(text='투명 영역 채우기' if photos else '최대 변 0 = 원본 크기')
-        self.output_hint.configure(text='사진은 각 영역의 원본 크기로 저장합니다.' if photos
-                                   else '자동 저장은 원본을 분석하고 수동 저장은 현재 설정을 사용합니다.')
         for widget in (self.photo_row, self.timing, self.scale_row, self.bounce,
                        self.background_row, self.quality_label, self.quality_spin, self.play_btn):
             widget.pack_forget()
@@ -1139,28 +1152,37 @@ class App:
         else:
             self.review_btn.pack_forget()
             self.list_title.pack(side='left')
+        automatic = self.split_mode.get() == '자동 인식'
+        for button in self.mode_buttons:
+            button.state(['disabled' if self.busy else '!disabled'])
         self.detection_combo.configure(state='disabled' if self.busy else 'readonly')
-        self.auto_save_btn.configure(state='normal' if self.current and not self.busy else 'disabled')
+        if automatic:
+            self.detection_combo.pack(side='right', before=self.output_hint)
+        else:
+            self.detection_combo.pack_forget()
+        self.output_hint.configure(text='저장할 때 원본을 다시 분석합니다.' if automatic else
+                                   '보류 포함 · 개별 보정 우선' if pending else '현재 설정과 개별 보정을 사용합니다.')
+        item = self.work.items.get(self.current)
+        if (not self.busy and self.vars['output'].get() == '개별 사진' and item
+                and item.state == '완료' and item.photo_paths):
+            self.transfer_btn.configure(text=f'이 사진 {len(item.photo_paths)}장으로 GIF 만들기')
+            self.transfer_btn.pack(side='right', before=self.output_hint, padx=5)
+        else:
+            self.transfer_btn.pack_forget()
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
         self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
                                   text='100% · 이 파일만 조정' if self.image is not None else '이 파일만 조정')
         self.preset_btn.configure(state='disabled' if self.busy else 'normal')
         if not self.busy:
-            self.manual_btn.configure(text='이 파일 수동 저장…')
-        self.manual_btn.configure(state='normal' if ready and self.layout and not self.busy else 'disabled')
+            self.single_btn.configure(text='이 파일 저장')
+        self.single_btn.configure(state='normal' if self.current and (automatic or self.layout)
+                                  and not self.busy else 'disabled')
         total = len(self.work.items)
-        if total < 2:
-            self.auto_batch_btn.pack_forget()
-            self.save_btn.pack_forget()
-        elif not self.save_btn.winfo_manager():
-            self.save_btn.pack(side='right', after=self.manual_btn, padx=5)
-            self.auto_batch_btn.pack(side='right', after=self.auto_save_btn, padx=(0, 6))
         checked = len(self.work.checked)
-        self.auto_batch_btn.configure(text=f'체크 {checked}장 자동 저장…',
-                                      state='normal' if checked and not self.busy else 'disabled')
+        self.save_btn.configure(text=f'체크 {checked}장 일괄 저장…',
+                                state='normal' if checked and not self.busy else 'disabled')
         errors = sum(bool(i.preview_error or i.error) for i in self.work.items.values())
         items = self.work.items.values()
-        new = targets(items, 'new')
         reviewed = targets(items, 'reviewed')
         if not self.busy and any(i.state == '대기' and i.review_digest is not None for i in items):
             self.reviewed_btn.configure(text=f'검토 완료 {len(reviewed)}장 저장…',
@@ -1170,14 +1192,14 @@ class App:
             self.reviewed_btn.pack_forget()
         resume = targets(items, 'resume')
         retry = targets(items, 'retry')
-        for button, group in [(self.resume_btn, resume), (self.retry_btn, retry), (self.all_btn, total)]:
+        for button, group in [(self.resume_btn, resume), (self.retry_btn, retry)]:
             button.configure(state='normal' if group and not self.busy else 'disabled')
         self.resume_btn.configure(text=f'이어서 저장 {len(resume)}')
         self.retry_btn.configure(text=f'실패만 재시도 {len(retry)}')
         self.folder_btn.configure(state='normal' if self.folder else 'disabled')
         if not self.busy:
             for button, visible in ((self.resume_btn, resume), (self.retry_btn, retry),
-                                    (self.all_btn, total > 1), (self.folder_btn, self.folder and total)):
+                                    (self.folder_btn, self.folder and total)):
                 if visible and not button.winfo_manager():
                     button.pack(side='left', before=self.destination, padx=(0, 5))
                 elif not visible:
@@ -1186,17 +1208,11 @@ class App:
         self.count.configure(text=f'체크 {checked}/{total}장 · 오류 {errors}장')
         for index, button in enumerate(self.actions):
             button.configure(state='disabled' if self.busy or (index >= 3 and not total) else 'normal')
-        if self.busy:
-            self.save_btn.configure(state='disabled')
-            return
-        enabled = total > 1 and new
         if not total:
             self.progress.pack_forget()
             self.folder = None
             self.folder_btn.configure(state='disabled')
             self.destination.configure(text='')
-        label = f'신규 {len(new)}장 저장…'
-        self.save_btn.configure(text=label, state='normal' if enabled else 'disabled')
 
     def preview_selected(self, event=None):
         selection = self.tree.selection()
@@ -1400,19 +1416,26 @@ class App:
         self.play_btn.configure(text='일시정지')
         self.timer=self.root.after(self.preview_duration,self.tick)
 
-    def auto_batch(self):
+    def save_one(self):
+        if self.split_mode.get() == '자동 인식':
+            self.auto_save()
+        else:
+            self.save_selected()
+
+    def save_checked(self):
         items = self.work.checked
         if self.busy or not items:
             return
+        automatic = self.split_mode.get() == '자동 인식'
         try:
-            settings = self.settings(automatic=True)
+            settings = self.settings(automatic=automatic)
         except ValueError as exc:
             messagebox.showerror('저장 설정 오류', str(exc))
             return
         folder = self.choose_folder(items)
         if folder:
-            self.start_batch(snapshot(items, settings, folder, automatic=True,
-                                      collage=DETECTION_MODES[self.detection.get()]))
+            mode = DETECTION_MODES[self.detection.get()] if automatic else False
+            self.start_batch(snapshot(items, settings, folder, automatic=automatic, collage=mode))
 
     def auto_save(self):
         if self.busy or not self.current:
@@ -1457,6 +1480,7 @@ class App:
         self.busy = False
         item = self.work.items[job.id]
         self.frame_status.configure(text='')
+        item.photo_paths = ()
         if update.result:
             # Keep the manual preview and any per-file edits independent.
             apply_update(item, update)
@@ -1477,22 +1501,6 @@ class App:
         self.summary.configure(text=message)
         self.render(item)
         self.update_controls()
-
-    def save(self):
-        if self.busy or not self.work.checked:
-            return
-        if len(self.work.items) == 1:
-            return self.save_selected()
-        items = targets(self.work.items.values(), 'new')
-        if items:
-            try:
-                settings = self.settings()
-            except ValueError as exc:
-                messagebox.showerror('설정 오류', str(exc))
-                return
-            folder = self.choose_folder(items)
-            if folder:
-                self.start_batch(snapshot(items, settings, folder))
 
     def save_selected(self):
         if self.busy or not self.current or self.image is None:
@@ -1530,6 +1538,7 @@ class App:
         if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{dest}\n기존 파일을 교체할까요?'):
             return
         self.single_item = item
+        item.photo_paths = ()
         self.single_item.auto_note = ''
         self.single_item.job = None
         self.single_item.state = '처리 중'
@@ -1538,7 +1547,7 @@ class App:
         self.progress.pack_forget()
         self.busy = True
         self.update_controls()
-        self.manual_btn.configure(text='GIF 제작 중…')
+        self.single_btn.configure(text='GIF 제작 중…')
         image = self.image
         job = Job(self.single_item.id, self.single_item.path, settings, dest.parent,
                   review_digest=digest)
@@ -1660,7 +1669,7 @@ class App:
         self.show_progress_panel()
         self.stop_btn.configure(state='normal', text='현재 파일 완료 후 중지')
         self.stop_btn.pack(side='left', before=self.destination, padx=(0, 5))
-        for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
+        for button in (self.resume_btn, self.retry_btn, self.folder_btn):
             button.pack_forget()
         for job in jobs:
             item = self.work.items[job.id]
@@ -1768,7 +1777,7 @@ class App:
                     self.update_controls()
                     self.notice.configure(text='원본 변경 · 다시 검토하세요.')
                     continue
-                if event[0]=='progress': self.manual_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
+                if event[0]=='progress': self.single_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
                 else:
                     self.busy = False
                     item = self.single_item
@@ -1786,7 +1795,6 @@ class App:
 
     def on_destroy(self, event):
         if event.widget == self.root:
-            self.sequence.shutdown()
             self.worker.close()
 
     def close(self):

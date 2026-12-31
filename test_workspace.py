@@ -41,6 +41,155 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(self.app.status['text'])
 
+    def test_auto_transfer_and_real_choice_dialog(self):
+        from test_measured import sheet
+        from tkinter import Toplevel
+        app = self.app
+        sheet((2,), (3,), (1, 2, 3, 4))[0].save(self.paths[0])
+        app.tabs[1].invoke()
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        app.single_btn.invoke()
+        self.wait_batch()
+        item = app.work.items[app.current]
+        self.assertEqual(len(item.photo_paths), 4)
+        self.assertTrue(all(p.suffix == '.png' for p in item.photo_paths))
+        app.transfer_btn.invoke()
+        self.wait_batch()
+        self.wait_sequence()
+        self.assertEqual(app.sequence.paths, list(item.photo_paths))
+        app.tabs[1].invoke()
+
+        def cancel():
+            for window in self.root.winfo_children() + app.sequence.winfo_children():
+                if isinstance(window, Toplevel):
+                    window.destroy()
+
+        self.root.after(100, cancel)
+        app.transfer_btn.invoke()
+        self.assertFalse(app.composing)
+        self.assertEqual(app.sequence.paths, list(item.photo_paths))
+
+    def wait_sequence(self):
+        deadline = time.monotonic()+5
+        while time.monotonic() < deadline:
+            self.root.update()
+            if self.app.sequence.frames:
+                return
+            time.sleep(.01)
+        self.fail(self.app.sequence.status['text'])
+
+    def test_checked_manual_includes_auto_hold_and_review(self):
+        from test_confidence import broken_sheet
+        from worklist import GridOverride
+        app = self.app
+        for path, n in zip(self.paths, [10, 4]):
+            broken_sheet(n).save(path)
+        app.add_files(self.paths)
+        app.preset(2, 2)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save_btn.invoke()
+            self.wait_batch()
+            self.assertEqual((first.state, second.state), ('보류', '확인 필요'))
+            self.assertFalse(list(self.folder.glob('*.gif')))
+            second.override = GridOverride(1, 1, 3, 2)
+            app.mode_buttons[1].invoke()
+            self.assertEqual(app.save_btn['text'], '체크 2장 일괄 저장…')
+            with patch('batch.assess_unified', side_effect=AssertionError):
+                app.save_btn.invoke()
+                self.assertTrue(all(b.instate(['disabled']) for b in app.mode_buttons))
+                self.wait_batch()
+            for item, dims in [(first, (2, 2)), (second, (3, 2))]:
+                self.assertEqual(item.state, '완료')
+                self.assertFalse(item.job.automatic)
+                self.assertEqual((item.job.settings.rows, item.job.settings.cols), dims)
+            self.assertNotEqual(first.result, second.result)
+            app.save_btn.invoke()
+            self.wait_batch()
+            self.assertEqual(len(list(self.folder.glob('*.gif'))), 4)
+
+    def test_transfer_is_ordered_and_atomic(self):
+        app = self.app
+        app.tabs[1].invoke()
+        app.add_files(self.paths)
+        app.mode_buttons[1].invoke()
+        app.preset(2, 2)
+        app.vars['photo_format'].set('JPG')
+        self.wait_preview()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save_btn.invoke()
+            self.wait_batch()
+        first, second = app.work.items.values()
+        self.assertNotEqual(first.result, second.result)
+        self.assertTrue(app.transfer_btn.winfo_ismapped())
+        extra = first.result / 'extra.jpg'
+        Image.new('RGB', (4, 4)).save(extra)
+        expected = [first.result / f'{first.path.stem}_{i:03d}.jpg' for i in range(1, 5)]
+        self.assertEqual(list(first.photo_paths), expected)
+        seq = app.sequence
+        seq.add(self.paths)
+        with patch('sequence_panel.choose_transfer', return_value=''):
+            app.transfer_btn.invoke()
+        self.assertFalse(app.composing)
+        self.assertEqual(seq.paths, self.paths)
+        with patch('sequence_panel.choose_transfer', return_value='append'):
+            app.transfer_btn.invoke()
+            self.wait_batch()
+        self.assertTrue(app.composing)
+        self.assertEqual(seq.paths, self.paths+expected)
+        app.tabs[1].invoke()
+        with patch('sequence_panel.choose_transfer', return_value='replace'):
+            app.transfer_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(seq.paths, expected)
+        app.tabs[1].invoke()
+        app.tree.selection_set(second.id)
+        self.root.update()
+        second.photo_paths[0].unlink()
+        with patch('sequence_panel.choose_transfer', return_value='replace'), \
+                patch('app.messagebox.showerror') as error:
+            app.transfer_btn.invoke()
+            self.wait_batch()
+            error.assert_called_once()
+            self.assertIn(str(second.photo_paths[0]), error.call_args.args[1])
+        self.assertFalse(app.composing)
+        self.assertEqual(seq.paths, expected)
+        self.assertTrue(extra.exists())
+
+    def test_pinned_canvas_survives_reorder_remove_and_save(self):
+        app = self.app
+        app.tabs[2].invoke()
+        seq = app.sequence
+        Image.new('RGB', (50, 80), 'green').save(self.paths[1])
+        seq.add([self.paths[0], self.paths[1], self.paths[1]])
+        self.wait_sequence()
+        seq.pin.invoke()
+        self.wait_sequence()
+        self.assertTrue(seq.limit_input.instate(['disabled']))
+        seq.reverse()
+        self.wait_sequence()
+        self.assertEqual(seq.preview_size, (30, 30))
+        seq.remove()
+        self.wait_sequence()
+        dest = self.folder / 'fixed.gif'
+        with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+                patch('app.messagebox.showinfo'):
+            seq.save_btn.invoke()
+            self.wait_batch()
+        with Image.open(dest) as gif:
+            self.assertEqual((gif.size, gif.n_frames), ((30, 30), 2))
+        self.assertTrue(seq.limit_input.instate(['disabled']))
+        seq.pin.invoke()
+        self.wait_sequence()
+        self.assertEqual(seq.preview_size, (50, 80))
+        seq.pin.invoke()
+        with patch('app.messagebox.askyesno', return_value=True):
+            seq.clear(True)
+        self.assertIsNone(seq.fixed_size)
+        self.assertFalse(seq.limit_input.instate(['disabled']))
+
     def test_task_tabs_hide_irrelevant_settings(self):
         app = self.app
         if not app.options.winfo_manager():
@@ -111,7 +260,7 @@ class WorkspaceTests(unittest.TestCase):
         app.add_files(self.paths)
         self.wait_preview()
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.auto_batch_btn.invoke()
+            app.save_btn.invoke()
             self.wait_batch()
         first, second = app.work.items.values()
         self.assertIn('2행 × 2열', first.auto_note)
@@ -126,7 +275,7 @@ class WorkspaceTests(unittest.TestCase):
         image.save(self.paths[0])
         app.add_files(self.paths[:1])
         self.wait_preview()
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         item = app.work.items[app.current]
         self.assertIn(item.state, ('보류', '확인 필요'))
@@ -137,7 +286,8 @@ class WorkspaceTests(unittest.TestCase):
         dest = self.folder / 'manual.gif'
         with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
                 patch('app.messagebox.showinfo'), patch('app.messagebox.showerror'):
-            app.manual_btn.invoke()
+            app.mode_buttons[1].invoke()
+            app.single_btn.invoke()
             self.wait_batch()
         self.assertEqual(item.state, '완료')
         with Image.open(dest) as gif:
@@ -153,7 +303,8 @@ class WorkspaceTests(unittest.TestCase):
         first.checked = False
         app.update_controls()
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.manual_btn.invoke()
+            app.mode_buttons[1].invoke()
+            app.single_btn.invoke()
             self.wait_batch()
         self.assertEqual(len(list(first.result.glob('*.png'))), 9)
         self.assertEqual(second.state, '대기')
@@ -203,6 +354,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(app.current, first.id)
         self.assertEqual(app.work.checked, [second])
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.mode_buttons[1].invoke()
             app.save_btn.invoke()
         deadline = time.monotonic() + 10
         while app.busy and time.monotonic() < deadline:
@@ -218,7 +370,7 @@ class WorkspaceTests(unittest.TestCase):
         app.remove()
         self.wait_preview()
         with patch('app.filedialog.asksaveasfilename', return_value='') as dialog:
-            app.save()
+            app.save_selected()
             dialog.assert_called_once()
         with patch('app.messagebox.askyesno', return_value=True):
             app.clear()
@@ -255,8 +407,8 @@ class WorkspaceTests(unittest.TestCase):
             self.root.tk.call('tk', 'scaling', percent / 75)
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
-            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn,
-                           app.auto_save_btn, app.manual_btn, app.save_btn, app.play_btn, *app.tabs,
+            for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, *app.mode_buttons,
+                           app.single_btn, app.save_btn, app.play_btn, *app.tabs,
                            app.detection_combo]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
@@ -391,13 +543,14 @@ class WorkspaceTests(unittest.TestCase):
 
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)), \
              patch('app.run_jobs', pause):
-            app.save()
+            app.mode_buttons[1].invoke()
+            app.save_checked()
             self.assertTrue(started.wait(3))
             try:
                 app.clear()
                 app.remove()
                 app.check_all(False)
-                app.save()
+                app.save_checked()
                 self.assertEqual(len(app.work.checked), 2)
                 self.assertTrue(app.save_btn.instate(['disabled']))
                 app.vars['duration'].set('400')
@@ -414,14 +567,15 @@ class WorkspaceTests(unittest.TestCase):
         with Image.open(second.result) as gif:
             self.assertEqual(gif.info['duration'], 1800)
         self.assertEqual(len(list(self.folder.glob('*.gif'))), 2)
-        self.assertTrue(app.save_btn.instate(['disabled']))
+        self.assertTrue(app.save_btn.instate(['!disabled']))
 
     def test_retry_cancel_then_apply_current_settings(self):
         app = self.app
         self.paths[1].write_bytes(b'invalid')
         app.add_files(self.paths)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.save()
+            app.mode_buttons[1].invoke()
+            app.save_checked()
             self.wait_batch()
         first, second = app.work.items.values()
         self.assertEqual((first.state, second.state), ('완료', '실패'))
@@ -446,7 +600,8 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)), \
              patch('batch.process', side_effect=RuntimeError('worker fault')), \
              patch('app.messagebox.showerror') as warning:
-            app.save()
+            app.mode_buttons[1].invoke()
+            app.save_checked()
             self.wait_batch()
             warning.assert_called_once()
         first, second = app.work.items.values()
@@ -525,7 +680,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('[개별]', app.tree.set(first.id, 'file'))
         self.assertIsNone(second.override)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.save()
+            app.mode_buttons[1].invoke()
+            app.save_checked()
             self.wait_batch()
         self.assertEqual(first.job.settings, app.request.settings)
         self.assertEqual(second.job.settings.outer, 3)
@@ -559,7 +715,7 @@ class WorkspaceTests(unittest.TestCase):
         dest = self.folder / 'output.gif'
         with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
              patch('app.messagebox.showinfo') as success:
-            app.save()
+            app.save_selected()
             self.wait_batch()
             success.assert_called_once()
         with Image.open(dest) as gif:
@@ -669,7 +825,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((app.request.settings.rows, app.request.settings.cols), (2, 4))
         self.assertIsNone(second.override)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.save()
+            app.mode_buttons[1].invoke()
+            app.save_checked()
             self.wait_batch()
         self.assertEqual(second.job.settings, app.settings())
         with Image.open(first.result) as gif:
@@ -722,7 +879,8 @@ class WorkspaceTests(unittest.TestCase):
         inspect(False, False)
         self.assertEqual(first.override, original)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.save()
+            app.mode_buttons[1].invoke()
+            app.save_checked()
             self.wait_batch()
         with Image.open(first.result) as gif:
             self.assertEqual((gif.size, gif.n_frames), ((48, 38), 6))
@@ -798,7 +956,7 @@ class WorkspaceTests(unittest.TestCase):
         from test_measured import sheet
         from worklist import GridOverride
         app = self.app
-        self.assertTrue(app.auto_save_btn.instate(['disabled']))
+        self.assertTrue(app.single_btn.instate(['disabled']))
         image, boxes = sheet((2, 6), (5,), (1, 3, 4, 7))
         for path in self.paths:
             image.save(path)
@@ -815,9 +973,9 @@ class WorkspaceTests(unittest.TestCase):
         app.vars['limit'].set('4')
         app.reverse.set(True)
         with patch('app.filedialog.asksaveasfilename') as choose_file,                 patch('app.filedialog.askdirectory') as choose_dir:
-            app.auto_save_btn.invoke()
+            app.single_btn.invoke()
             self.assertTrue(app.busy)
-            self.assertTrue(app.auto_save_btn.instate(['disabled']))
+            self.assertTrue(app.single_btn.instate(['disabled']))
             app.auto_save()
             app.tree.selection_set(second.id)
             app.vars['duration'].set('400')
@@ -852,7 +1010,7 @@ class WorkspaceTests(unittest.TestCase):
         previous = item.job
         for length, state in [(4, '확인 필요'), (10, '보류')]:
             broken_sheet(length).save(item.path)
-            app.auto_save_btn.invoke()
+            app.single_btn.invoke()
             self.wait_batch()
             self.assertIn(state, app.summary['text'])
             self.assertIn(state, item.auto_note)
@@ -870,17 +1028,17 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         item = app.work.items[app.current]
         app.vars['limit'].set('13')
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         self.assertIn('프레임 수', item.auto_note)
         app.vars['limit'].set('0')
         with patch('batch.write_gif', side_effect=PermissionError('denied')):
-            app.auto_save_btn.invoke()
+            app.single_btn.invoke()
             self.wait_batch()
         self.assertIn('쓰기 실패', item.auto_note)
         self.assertFalse(list(self.folder.rglob('*.gif')))
         self.assertFalse(list(self.folder.rglob('*.tmp')))
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         self.assertTrue(item.result.exists())
         self.assertEqual(item.state, '완료')
@@ -903,18 +1061,18 @@ class WorkspaceTests(unittest.TestCase):
         first, uncertain, failed, skipped, last, excluded = app.work.items.values()
         first.override = GridOverride(3, 1, 2, 2)
         app.check_all(False)
-        self.assertTrue(app.auto_batch_btn.instate(['disabled']))
+        self.assertTrue(app.save_btn.instate(['disabled']))
         app.check_all(True)
         app.toggle_check(key=excluded.id)
         app.vars['rows'].set('')
         with patch('app.filedialog.askdirectory', return_value=''):
-            app.auto_batch_btn.invoke()
+            app.save_btn.invoke()
         self.assertFalse(app.busy)
         self.assertTrue(all(item.state == '대기' for item in app.work.items.values()))
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)) as choose:
-            app.auto_batch_btn.invoke()
-            self.assertTrue(app.auto_batch_btn.instate(['disabled']))
-            app.auto_batch()
+            app.save_btn.invoke()
+            self.assertTrue(app.save_btn.instate(['disabled']))
+            app.save_checked()
             self.wait_batch()
             choose.assert_called_once()
         self.assertEqual([item.state for item in app.work.items.values()],
@@ -945,7 +1103,7 @@ class WorkspaceTests(unittest.TestCase):
         app.tree.selection_set(uncertain.id)
         self.root.update()
         self.wait_preview()
-        self.assertTrue(app.save_btn.instate(['disabled']))
+        self.assertTrue(app.save_btn.instate(['!disabled']))
         with patch('app.GridDialog') as dialog:
             dialog.return_value.restore = False
             dialog.return_value.result = GridOverride(0, 3, 6, 2)
@@ -972,11 +1130,13 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.simpledialog.askstring', return_value='사진용'):
             app.save_current()
         with patch('app.filedialog.askdirectory', return_value=''):
-            app.manual_btn.invoke()
+            app.mode_buttons[1].invoke()
+            app.single_btn.invoke()
         self.assertFalse(app.busy)
         self.assertIsNone(app.work.items[app.current].result)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)),                 patch('app.filedialog.asksaveasfilename') as gif_dialog:
-            app.manual_btn.invoke()
+            app.mode_buttons[1].invoke()
+            app.single_btn.invoke()
             self.wait_batch()
             gif_dialog.assert_not_called()
         item = app.work.items[app.current]
@@ -998,7 +1158,7 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         first, second = app.work.items.values()
         app.vars['output'].set('개별 사진')
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         self.assertEqual(first.result, app.folder)
         self.assertFalse(list(first.result.glob('*.gif')))
@@ -1007,7 +1167,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(file.tobytes(), image.crop(box).tobytes())
         app.vars['output'].set('개별 사진')
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.auto_batch_btn.invoke()
+            app.save_btn.invoke()
             app.vars['output'].set('GIF')
             self.wait_batch()
         self.assertEqual(len(list(first.result.glob('*.png'))), 6)
@@ -1112,7 +1272,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(item.override.measured.boxes, expected)
         app.vars['output'].set('개별 사진')
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.save()
+            app.save_selected()
             self.wait_batch()
         for n, box in enumerate(expected, 1):
             with Image.open(item.result / f'{item.path.stem}_{n:03d}.png') as photo:
@@ -1130,7 +1290,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(app.detection.get(), '자동 판단')
         app.detection.set('콜라주')
         app.vars['output'].set('개별 사진')
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.assertTrue(app.detection_combo.instate(['disabled']))
         self.wait_batch()
         self.assertEqual(len(list(first.result.glob('*.png'))), len(BOXES))
@@ -1138,7 +1298,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(first.override, GridOverride(1, 2))
         app.vars['output'].set('GIF')
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.auto_batch_btn.invoke()
+            app.save_btn.invoke()
             app.detection.set('일반 격자')
             self.wait_batch()
         with Image.open(first.result) as gif:
@@ -1214,11 +1374,11 @@ class WorkspaceTests(unittest.TestCase):
         image.paste('red', boxes[1])
         image.save(item.path)
         app.detection.set('콜라주')
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         app.detection.set('일반 격자')
         self.assertEqual(item.state, '확인 필요')
-        self.assertTrue(app.save_btn.instate(['disabled']))
+        self.assertTrue(app.save_btn.instate(['!disabled']))
 
         def inspect(dialog):
             self.assertEqual(dialog.image.size, image.size)
@@ -1247,7 +1407,7 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         first, second = app.work.items.values()
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
-            app.auto_batch_btn.invoke()
+            app.save_btn.invoke()
             self.wait_batch()
         app.detection.set('콜라주')
         second.checked = False
@@ -1281,7 +1441,7 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         item = app.work.items[app.current]
         previous = item.override = GridOverride(1, 2)
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         self.inspect_pending(lambda d: self.assertEqual(d.draft()[0], previous))
         self.assertIs(item.override, previous)
@@ -1304,7 +1464,7 @@ class WorkspaceTests(unittest.TestCase):
         app.add_files(self.paths)
         self.wait_preview()
         first, untouched = app.work.items.values()
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         with patch('app.messagebox.askyesno', return_value=True):
             self.inspect_pending(lambda d: d.ok())
@@ -1337,7 +1497,7 @@ class WorkspaceTests(unittest.TestCase):
         app.add_files(self.paths[:1])
         self.wait_preview()
         item = app.work.items[app.current]
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         with patch('app.messagebox.askyesno', return_value=True):
             self.inspect_pending(lambda d: d.ok())
@@ -1350,7 +1510,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
                 patch('app.messagebox.askyesno', return_value=True), \
                 patch('app.messagebox.showinfo'), patch('app.messagebox.showerror'):
-            app.save()
+            app.save_selected()
             self.wait_batch()
         self.assertEqual(item.state, '확인 필요')
         self.assertEqual(dest.read_bytes(), b'keep')
@@ -1366,7 +1526,7 @@ class WorkspaceTests(unittest.TestCase):
         broken_sheet(4).save(self.paths[0])
         app.add_files(self.paths)
         self.wait_preview()
-        app.auto_save_btn.invoke()
+        app.single_btn.invoke()
         self.wait_batch()
         with patch('app.messagebox.askyesno', return_value=True):
             self.inspect_pending(lambda d: d.ok())
