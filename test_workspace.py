@@ -220,6 +220,109 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(seq.fixed_size)
         self.assertFalse(seq.limit_input.instate(['disabled']))
 
+    def test_thumbnail_resume_and_retry_only_target_rows(self):
+        from thumbnails import Thumbnail
+        from threading import Event
+        self.app.tabs[3].invoke()
+        panel = self.app.thumbnails
+        self.root.geometry('850x610')
+        bad = self.folder / 'broken.png'
+        bad.write_bytes(b'not an image')
+        last = self.folder / 'last.png'
+        Image.new('RGB', (100, 50), 'orange').save(last)
+        panel.add([self.paths[0], bad, self.paths[1], last])
+        panel.limit.set('20')
+        entered, release = Event(), Event()
+        save = Thumbnail.save
+
+        def pause(settings, source, *args, **kwargs):
+            if source == self.paths[1]:
+                entered.set()
+                release.wait(5)
+            return save(settings, source, *args, **kwargs)
+
+        with patch.object(Thumbnail, 'save', pause), patch(
+                'thumbnail_panel.filedialog.askdirectory', return_value=str(self.folder)):
+            panel.save_btn.invoke()
+            try:
+                self.assertTrue(entered.wait(4))
+                panel.stop_btn.invoke()
+            finally:
+                release.set()
+            self.wait_batch()
+        self.root.update()
+        self.assertEqual([panel.tree.set(str(i), 'state') for i in range(4)],
+                         ['완료', '실패', '완료', '미처리'])
+        self.assertTrue(panel.resume_btn.winfo_ismapped())
+        self.assertTrue(panel.retry_btn.winfo_ismapped())
+        panel.tree.focus('1')
+        with patch('thumbnail_panel.messagebox.showinfo') as dialog:
+            from types import SimpleNamespace
+            panel.show_result(SimpleNamespace(num='??'))
+            self.assertIn(panel.results[bad].note, dialog.call_args.args[1])
+        saved = [panel.results[path].output for path in self.paths]
+        stamps = [(p.read_bytes(), p.stat().st_mtime_ns) for p in saved]
+        extra = self.folder / 'new.png'
+        Image.new('RGB', (40, 40)).save(extra)
+        panel.add([extra])
+        panel.limit.set('0')
+        panel.format.set('JPG')
+        with patch('thumbnail_panel.filedialog.askdirectory') as choose:
+            panel.resume_btn.invoke()
+            self.wait_batch()
+            choose.assert_not_called()
+        self.assertEqual(int(panel.bar['maximum']), 1)
+        self.assertEqual(panel.results[bad].state, '실패')
+        self.assertNotIn(extra, panel.results)
+        with Image.open(panel.results[last].output) as im:
+            self.assertEqual((im.format, im.size), ('PNG', (20, 10)))
+        panel.tree.selection_set('0')
+        panel.remove()
+        self.assertEqual(panel.tree.set('0', 'state'), '실패')
+        Image.new('RGB', (30, 30), 'blue').save(bad)
+        with patch('thumbnail_panel.filedialog.askdirectory', return_value=''):
+            panel.retry_btn.invoke()
+        self.assertEqual(panel.results[bad].state, '실패')
+        with patch('thumbnail_panel.filedialog.askdirectory', return_value=str(self.folder)):
+            panel.retry_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(panel.results[bad].state, '완료')
+        self.assertEqual(panel.tree.set('0', 'output'), 'broken_thumbnail.png')
+        self.assertEqual(stamps, [(p.read_bytes(), p.stat().st_mtime_ns) for p in saved])
+        self.assertEqual(len(list(self.folder.glob('*_thumbnail*.png'))), 4)
+        self.assertFalse(panel.recovery.winfo_manager())
+
+    def test_thumbnail_write_error_retry_and_reset(self):
+        self.app.tabs[3].invoke()
+        panel = self.app.thumbnails
+        panel.add(self.paths)
+        destination = self.folder / 'other'
+        destination.mkdir()
+        from thumbnails import publish_new
+
+        def deny_second(temp, target):
+            if target.stem.endswith('_2'):
+                raise PermissionError('권한 없음')
+            publish_new(temp, target)
+
+        with patch('thumbnails.publish_new', deny_second), patch(
+                'thumbnail_panel.filedialog.askdirectory', return_value=str(self.folder)):
+            panel.save()
+            self.wait_batch()
+        self.assertIn('권한 없음', panel.tree.set('1', 'output'))
+        first = panel.results[self.paths[0]].output
+        stamp = first.read_bytes(), first.stat().st_mtime_ns
+        with patch('thumbnail_panel.filedialog.askdirectory', return_value=str(destination)):
+            panel.retry_btn.invoke()
+            self.wait_batch()
+        self.assertEqual(stamp, (first.read_bytes(), first.stat().st_mtime_ns))
+        self.assertEqual(panel.results[self.paths[1]].output.parent, destination)
+        self.assertEqual(len(list(destination.iterdir())), 1)
+        with patch('thumbnail_panel.messagebox.askyesno', return_value=True):
+            panel.clear()
+        self.assertFalse(panel.results)
+        self.assertIsNone(panel.batch_settings)
+
     def test_thumbnail_tab_batch_and_isolation(self):
         app = self.app
         app.add_files(self.paths)

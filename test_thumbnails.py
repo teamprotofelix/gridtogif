@@ -58,6 +58,17 @@ class ThumbnailTests(unittest.TestCase):
                 Thumbnail().save(self.path, self.folder)
         self.assertFalse(list(self.folder.glob('*.tmp')))
 
+    def test_batch_skips_claimed_numbers_without_overwriting(self):
+        from thumbnails import publish_new
+        existing = self.folder / '여행.봄_thumbnail_2.png'
+        existing.write_bytes(b'keep')
+        queue = SimpleQueue()
+        with patch('thumbnails.publish_new', wraps=publish_new) as publish:
+            export_thumbnails(Thumbnail(), [self.path]*8, self.folder, Event(), queue)
+        self.assertEqual(publish.call_count, 9)
+        self.assertEqual(existing.read_bytes(), b'keep')
+        self.assertEqual(len({queue.get_nowait()[1] for _ in range(8)}), 8)
+
     def test_invalid_settings(self):
         for limit in (0, -1, 4097):
             with self.assertRaises(ValueError):
