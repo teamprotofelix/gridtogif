@@ -6,7 +6,7 @@ import unittest
 from PIL import Image, ImageDraw
 
 from evaluate_unified import cases_for, score, verify_exports
-from guides import Confidence, _flat_band, _white_frame, assess_unified
+from guides import Confidence, _flat_band, _frame_spans, assess_unified
 from test_unified import scenes
 
 
@@ -34,6 +34,15 @@ class UnifiedEvaluationTests(unittest.TestCase):
             path = Path(folder) / 'sheet.png'
             image.save(path)
             verify_exports(path, image.convert('RGBA'), boxes)
+
+    def test_verify_equal_frames_with_combined_duration(self):
+        from test_measured import sheet
+        image, boxes = sheet((3,), (4,), (2, 2, 2, 2))
+        image.paste(image.crop(boxes[0]), boxes[1])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'repeat.png'
+            image.save(path)
+            verify_exports(path, image, boxes)
 
     def test_dark_frame_keeps_manual_candidate(self):
         image = Image.new('RGB', (360, 360))
@@ -65,6 +74,7 @@ class UnifiedEvaluationTests(unittest.TestCase):
         for x in (4, 64):
             for y in (4, 64):
                 image.paste('green', (x, y, x+56, y+56))
-        self.assertEqual(_white_frame(image, axis, axis), (((4, 60), (64, 120)),)*2)
+        self.assertEqual(_frame_spans(image, axis, axis), (((4, 60), (64, 120)),)*2)
         image.paste('green', (0, 0, 124, 4))
-        self.assertEqual(_white_frame(image, axis, axis), (axis, axis))
+        self.assertEqual(_frame_spans(image, axis, axis),
+                         (((4, 60), (64, 120)), ((0, 60), (64, 120))))

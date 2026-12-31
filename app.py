@@ -97,8 +97,11 @@ class GridDialog(simpledialog.Dialog):
         self.suggest_btn.pack(side='right')
         self.edit_btn = ttk.Button(controls, text='영역 편집', width=-1, command=self.edit_boxes)
         self.edit_btn.pack(side='right', padx=4)
-        self.verdict = ttk.Label(master, wraplength=650)
-        self.verdict.pack(anchor='w')
+        verdict_row = ttk.Frame(master)
+        verdict_row.pack(fill='x')
+        self.compare_btn = ttk.Button(verdict_row, command=self.compare_candidate)
+        self.verdict = ttk.Label(verdict_row, wraplength=510)
+        self.verdict.pack(side='left')
         self.note = ttk.Label(master, style='Muted.TLabel', wraplength=650)
         self.note.pack(anchor='w', pady=5)
         self.note.configure(text='100% · 드래그로 이동 · 붉은 영역은 저장에서 제외됩니다.')
@@ -136,8 +139,19 @@ class GridDialog(simpledialog.Dialog):
                 self.apply_btn.configure(state='normal')
         self.redraw()
 
+    def compare_candidate(self):
+        current = self.assessment
+        if current and current.alternative and self.analysis_job is None:
+            self.set_collage(replace(current, grid=current.alternative, alternative=current.grid))
+            self.redraw()
+
     def show_assessment(self, result):
         self.assessment = result
+        if result.alternative:
+            self.compare_btn.configure(text=f'{len(result.alternative.boxes)}장 후보 보기')
+            self.compare_btn.pack(side='right')
+        else:
+            self.compare_btn.pack_forget()
         held = result.confidence is Confidence.HOLD
         self.apply_btn.configure(state='disabled' if held else 'normal')
         color = ACCENT if result.confidence is Confidence.HIGH else '#ffd15f'
@@ -158,6 +172,9 @@ class GridDialog(simpledialog.Dialog):
             self.suggest_btn.configure(state='disabled' if self.measured else 'normal')
 
     def use_uniform(self):
+        if self.assessment and self.assessment.alternative:
+            self.compare_btn.pack_forget()
+            self.assessment = Assessment(Confidence.REVIEW, '수동 경계를 확인하세요.')
         self.measured = None
         self.show_dimensions()
         self.sync_measurement()
@@ -261,6 +278,7 @@ class GridDialog(simpledialog.Dialog):
         self.uniform_btn.configure(state='disabled')
         self.auto_btn.configure(state='disabled')
         self.collage_btn.configure(state='disabled')
+        self.compare_btn.pack_forget()
         self.edit_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
         if reload_source:

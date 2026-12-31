@@ -68,15 +68,25 @@ def verify_exports(path, image, boxes):
             else:
                 size = validate_output(layout, order, 200, 160)
                 with Image.open(update.result) as gif:
-                    if (gif.n_frames, gif.size) != (len(boxes), size):
-                        raise ValueError((path, 'frames'))
-                    for i, box in enumerate(boxes):
+                    if gif.size != size:
+                        raise ValueError((path, 'size'))
+                    # Consecutive identical frames share one GIF delay.
+                    # Verify every 200 ms slot against its original crop.
+                    slot = 0
+                    for i in range(gif.n_frames):
                         gif.seek(i)
-                        frame = make_frame(image, box, size, 'white',
-                                           canvas=layout.size if layout.irregular else None)
-                        expected = frame.quantize(256).convert('RGB').tobytes()
-                        if gif.info['duration'] != 200 or gif.convert('RGB').tobytes() != expected:
-                            raise ValueError((path, i))
+                        count, remainder = divmod(gif.info['duration'], 200)
+                        if remainder or not count or slot + count > len(boxes):
+                            raise ValueError((path, i, 'duration'))
+                        actual = gif.convert('RGB').tobytes()
+                        for box in boxes[slot:slot+count]:
+                            frame = make_frame(image, box, size, 'white',
+                                               canvas=layout.size if layout.irregular else None)
+                            if actual != frame.quantize(256).convert('RGB').tobytes():
+                                raise ValueError((path, slot))
+                            slot += 1
+                    if slot != len(boxes):
+                        raise ValueError((path, 'missing frames'))
 
 
 def evaluate(manifest, split, verify=False):

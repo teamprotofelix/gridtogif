@@ -1671,6 +1671,36 @@ class WorkspaceTests(unittest.TestCase):
         if errors:
             raise errors[0]
 
+    def test_review_switches_between_two_and_three_panels(self):
+        from gif_grid import Collage
+        from guides import Assessment, Confidence
+        from test_unified import scenes
+        boxes = ((0, 0, 170, 360), (170, 0, 360, 152), (170, 152, 360, 360))
+        image = scenes(boxes)
+        image.save(self.paths[0])
+        pair = Collage(image.size, (boxes[0], (170, 0, 360, 360)))
+        conflict = Assessment(Confidence.REVIEW, '경계 확인', pair,
+                              alternative=Collage(image.size, boxes))
+        self.app.add_files(self.paths[:1])
+        self.wait_preview()
+        with patch('batch.assess_unified', return_value=conflict):
+            self.app.single_btn.invoke()
+            self.wait_batch()
+
+        def compare(dialog):
+            for expected in (boxes, pair.boxes, boxes):
+                dialog.update_idletasks()
+                self.assertTrue(dialog.compare_btn.winfo_ismapped(), (dialog.assessment, dialog.compare_btn.winfo_manager()))
+                dialog.compare_btn.invoke()
+                self.assertEqual(dialog.draft()[1].boxes, expected)
+            dialog.ok()
+
+        with patch('app.assess_unified', return_value=conflict), patch(
+                'app.messagebox.askyesno', return_value=True) as approve:
+            self.inspect_pending(compare)
+            approve.assert_called_once()
+        self.assertEqual(self.app.work.items[self.app.current].override.measured.boxes, boxes)
+
     def test_single_collage_review_uses_fresh_source_and_original_mode(self):
         from guides import Confidence
         app = self.app
