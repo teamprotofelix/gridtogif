@@ -41,6 +41,66 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(self.app.status['text'])
 
+    def test_task_tabs_hide_irrelevant_settings(self):
+        app = self.app
+        if not app.options.winfo_manager():
+            app.toggle_settings()
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        app.vars['duration'].set('invalid')
+        app.tabs[1].invoke()
+        self.wait_preview()
+        self.assertEqual(app.settings().output, 'photos')
+        self.assertFalse(app.timing.winfo_ismapped())
+        self.assertFalse(app.play_btn.winfo_ismapped())
+        self.assertTrue(app.format_combo.winfo_ismapped())
+        self.assertFalse(app.quality_spin.winfo_ismapped())
+        self.assertIsNone(app.timer)
+        app.vars['photo_format'].set('JPG')
+        self.root.update()
+        self.assertTrue(app.quality_spin.winfo_ismapped())
+        app.vars['duration'].set('200')
+        app.tabs[0].invoke()
+        self.root.update()
+        self.assertTrue(app.timing.winfo_ismapped())
+        self.assertFalse(app.format_combo.winfo_ismapped())
+        self.assertEqual(len(app.work.items), 1)
+
+    def test_sequence_tab_export_and_isolation(self):
+        app = self.app
+        app.add_files(self.paths[:1])
+        app.tabs[2].invoke()
+        self.root.update()
+        self.assertFalse(app.collage_panel.winfo_ismapped())
+        seq = app.sequence
+        seq.add(self.paths)
+        seq.move(1)
+        self.assertEqual(seq.paths, self.paths[::-1])
+        seq.duration.set('300')
+        deadline = time.monotonic()+5
+        while not seq.frames and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.01)
+        self.assertEqual(len(seq.frames), 2)
+        seq.toggle()
+        self.assertIsNotNone(seq.timer)
+        dest = self.folder / 'sequence.gif'
+        with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+                patch('app.messagebox.showinfo'), patch('app.messagebox.showerror') as error:
+            seq.save_btn.invoke()
+            self.assertTrue(all(tab.instate(['disabled']) for tab in app.tabs))
+            self.wait_batch()
+            error.assert_not_called()
+        with Image.open(dest) as gif:
+            self.assertEqual(gif.n_frames, 2)
+            self.assertEqual(gif.info['duration'], 300)
+            self.assertEqual(gif.convert('RGB').getpixel((0, 0)), (0, 0, 255))
+        app.tabs[0].invoke()
+        self.root.update()
+        self.assertEqual(len(app.work.items), 1)
+        self.assertEqual(len(seq.paths), 2)
+        self.assertFalse(seq.winfo_ismapped())
+
     def test_default_mixed_auto_batch(self):
         from test_collage import collage
         from test_unified import scenes
@@ -196,8 +256,8 @@ class WorkspaceTests(unittest.TestCase):
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
             for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn,
-                           app.auto_save_btn, app.manual_btn, app.save_btn, app.play_btn, app.output_combo,
-                           app.format_combo, app.quality_spin, app.detection_combo]:
+                           app.auto_save_btn, app.manual_btn, app.save_btn, app.play_btn, *app.tabs,
+                           app.detection_combo]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -929,7 +989,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(app.settings().photo_format, 'JPG')
         self.assertEqual(app.settings().quality, 85)
 
-    def test_automatic_both_and_held_photo_batch(self):
+    def test_automatic_photos_and_held_photo_batch(self):
         from test_measured import sheet
         app = self.app
         image, boxes = sheet((2, 6), (5,), (1, 3, 4, 7))
@@ -937,11 +997,11 @@ class WorkspaceTests(unittest.TestCase):
         app.add_files(self.paths)
         self.wait_preview()
         first, second = app.work.items.values()
-        app.vars['output'].set('GIF + 사진')
+        app.vars['output'].set('개별 사진')
         app.auto_save_btn.invoke()
         self.wait_batch()
         self.assertEqual(first.result, app.folder)
-        self.assertEqual(len(list(first.result.glob('*.gif'))), 1)
+        self.assertFalse(list(first.result.glob('*.gif')))
         for n, box in enumerate(boxes, 1):
             with Image.open(first.result / f'{first.path.stem}_{n:03d}.png') as file:
                 self.assertEqual(file.tobytes(), image.crop(box).tobytes())
@@ -1257,14 +1317,14 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.askdirectory', return_value=''):
             app.reviewed_btn.invoke()
         self.assertEqual(first.state, '대기')
-        app.vars['output'].set('GIF + 사진')
+        app.vars['output'].set('개별 사진')
         app.preset(2, 2)
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
             app.reviewed_btn.invoke()
             self.wait_batch()
         self.assertEqual(first.state, '완료')
         self.assertEqual(len(list(first.result.glob('*.png'))), 12)
-        self.assertEqual(len(list(first.result.glob('*.gif'))), 1)
+        self.assertFalse(list(first.result.glob('*.gif')))
         self.assertEqual(untouched.state, '대기')
         self.assertIsNone(untouched.job)
         self.assertFalse(app.reviewed_btn.winfo_ismapped())
