@@ -7,20 +7,64 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
 from gif_grid import load_image, output_size, single_destination
-from sequence import Sequence
+from sequence import Sequence, SourceChanged, source_stamp, verify_sources
 from worklist import folder_images
 
 
-def preview(seq, stop):
-    size = seq.size()
-    # Bound the thumbnail cache independently of the output pixel budget.
-    bound = min(480, int((12_000_000 / len(seq.paths)) ** .5))
-    frames = []
-    for path in seq.paths:
+class PreviewCache:
+    """Used only by the serial worker. Retain one canvas and the active files."""
+
+    def __init__(self):
+        self.tiles = {}
+        self.geometry = None
+
+    def prepare(self, seq, stop):
+        stamps = []
+        for path in seq.paths:
+            if stop.is_set():
+                return
+            stamps.append(source_stamp(path))
+        active = set(stamps)
+        self.tiles = {k: v for k, v in self.tiles.items() if k in active}
+        # Limit the whole preview to 12 MP, even with many large originals.
+        bound = min(480, int((12_000_000 / len(stamps)) ** .5))
+        first = stamps[0]
+        if first not in self.tiles:
+            with self.open(first) as source:
+                size = seq.size(source.size)
+                self.configure(size, bound, seq.background)
+                self.store(seq, first, source)
+        else:
+            size = seq.size(self.tiles[first][0])
+            self.configure(size, bound, seq.background)
+        for stamp in stamps:
+            if stop.is_set():
+                return
+            if stamp not in self.tiles:
+                with self.open(stamp) as source:
+                    self.store(seq, stamp, source)
         if stop.is_set():
             return
-        frames.append(seq.frame(path, output_size(size, bound)))
-    return size, frames
+        verify_sources(stamps)
+        return size, [self.tiles[k][1] for k in stamps], tuple(stamps)
+
+    def configure(self, size, bound, background):
+        self.thumb = output_size(size, bound)
+        geometry = size, self.thumb, background
+        if self.geometry != geometry:
+            self.tiles.clear()
+            self.geometry = geometry
+
+    def open(self, stamp):
+        try:
+            return load_image(stamp[0])
+        except Exception as exc:
+            raise ValueError(f'{stamp[0].name} · 사진을 복원하거나 목록에서 제외하세요. {exc}') from exc
+
+    def store(self, seq, stamp, source):
+        tile = seq.render(source, self.thumb)
+        verify_sources((stamp,))
+        self.tiles[stamp] = source.size, tile
 
 
 def check_photos(paths):
@@ -59,6 +103,8 @@ class SequencePanel(ttk.Frame):
         super().__init__(parent, padding=16)
         self.lock = lock
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.cache = PreviewCache()
+        self.stamps = None
         self.future = self.export = self.timer = self.pending = None
         self.incoming = None
         self.fixed_size = self.preview_size = None
@@ -76,7 +122,7 @@ class SequencePanel(ttk.Frame):
         top.pack(fill='x')
         for label, cmd in [('새 작업', lambda: self.clear(True)), ('사진 추가', self.choose),
                            ('폴더 추가', self.folder), ('선택 제외', self.remove),
-                           ('목록 비우기', self.clear)]:
+                           ('목록 비우기', self.clear), ('다시 확인', self.refresh)]:
             self.button(top, label, cmd)
         ttk.Label(self, text='목록 위에서부터 한 장씩 재생합니다. 첫 사진의 비율에 맞추고 남는 공간은 배경색으로 채웁니다.',
                   style='Muted.TLabel').pack(anchor='w', pady=10)
@@ -123,7 +169,7 @@ class SequencePanel(ttk.Frame):
             if var is self.limit:
                 self.limit_input = field
             self.inputs.append(field)
-            var.trace_add('write', self.refresh)
+            var.trace_add('write', self.timing if var in (self.duration, self.repeat) else self.refresh)
         self.pin = ttk.Checkbutton(settings, text='현재 크기 고정', variable=self.pinned,
                                    command=self.toggle_size)
         self.pin.grid(row=2, column=0, columnspan=2, sticky='w')
@@ -245,15 +291,41 @@ class SequencePanel(ttk.Frame):
             self.bg.set('흰색')
         self.rebuild()
 
-    def sequence(self):
+    def sequence(self, *, visual=False):
         try:
-            duration, limit = int(self.duration.get()), int(self.limit.get())
+            duration = 200 if visual else int(self.duration.get())
+            limit = int(self.limit.get())
         except ValueError:
             raise ValueError('시간과 최대 변에 정수를 입력하세요.') from None
         return Sequence(tuple(self.paths), duration, limit, 'white' if self.bg.get() == '흰색'
                         else 'black', self.repeat.get() == '무한 반복', self.fixed_size)
 
+    def timing(self, *_):
+        if not self.frames:
+            return
+        try:
+            seq = self.sequence()
+        except ValueError as exc:
+            self.pause()
+            self.save_btn.state(['disabled'])
+            self.play.state(['disabled'])
+            self.status.configure(text=str(exc))
+            return
+        count = len(self.frames)
+        if count < 2:
+            self.status.configure(text='사진을 한 장 더 추가하세요.')
+            return
+        self.play.state(['!disabled'])
+        self.save_btn.state(['!disabled'])
+        if self.timer:
+            self.after_cancel(self.timer)
+            self.timer = self.after(seq.duration, self.advance)
+        w, h = self.preview_size
+        self.status.configure(text=f'{count}장 · {w}×{h}px · {count*seq.duration/1000:g}초/회 · '
+                                   f'{self.repeat.get()} · {self.bg.get()} 배경')
+
     def refresh(self, *_):
+        self.stamps = None
         self.preview_size = None
         self.sync_size()
         self.pause()
@@ -274,13 +346,14 @@ class SequencePanel(ttk.Frame):
             self.status.configure(text='미리보기 준비 중…')
             self.pending = self.after(130, self.prepare)
         else:
+            self.cache = PreviewCache()
             self.status.configure(text='사진을 두 장 이상 추가하세요.')
 
     def prepare(self):
         self.pending = None
         try:
             self.stop = Event()
-            self.future = self.pool.submit(preview, self.sequence(), self.stop)
+            self.future = self.pool.submit(self.cache.prepare, self.sequence(visual=True), self.stop)
         except ValueError as exc:
             self.status.configure(text=str(exc))
 
@@ -290,17 +363,10 @@ class SequencePanel(ttk.Frame):
         if self.future and self.future.done():
             future, self.future = self.future, None
             try:
-                size, self.frames = future.result()
-                self.preview_size = size
+                self.preview_size, self.frames, self.stamps = future.result()
                 self.sync_size()
                 self.draw()
-                count = len(self.paths)
-                if count >= 2:
-                    self.play.state(['!disabled'])
-                    self.save_btn.state(['!disabled'])
-                self.status.configure(text=f'{count}장 · {size[0]}×{size[1]}px · '
-                                      f'{count*self.sequence().duration/1000:g}초/회 · {self.bg.get()} 배경' if count >= 2
-                                      else '사진을 한 장 더 추가하세요.')
+                self.timing()
             except Exception as exc:
                 self.status.configure(text=f'미리보기 오류 · {exc}')
         if self.export and self.export.done():
@@ -308,6 +374,9 @@ class SequencePanel(ttk.Frame):
             self.set_busy(False)
             try:
                 path = future.result()
+            except SourceChanged as exc:
+                self.refresh()
+                messagebox.showwarning('원본 다시 확인', str(exc))
             except Exception as exc:
                 self.status.configure(text='저장 실패')
                 messagebox.showerror('저장 실패', str(exc))
@@ -360,7 +429,7 @@ class SequencePanel(ttk.Frame):
         self.sync_size()
 
     def save(self):
-        if len(self.paths) < 2 or not self.frames or self.export:
+        if len(self.paths) < 2 or not self.frames or self.export or self.save_btn.instate(['disabled']):
             return
         self.pause()
         path = filedialog.asksaveasfilename(initialfile='photos.gif', defaultextension='.gif',
@@ -372,7 +441,7 @@ class SequencePanel(ttk.Frame):
             overwrite = path.exists()
             if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{path}\n기존 파일을 교체할까요?'):
                 return
-            self.export = self.pool.submit(self.sequence().save, path, overwrite)
+            self.export = self.pool.submit(self.sequence().save, path, overwrite, expected=self.stamps)
             self.set_busy(True)
             self.status.configure(text='GIF 저장 중…')
         except (ValueError, OSError) as exc:
@@ -384,4 +453,5 @@ class SequencePanel(ttk.Frame):
                 self.after_cancel(handle)
         self.pending = self.timer = None
         self.stop.set()
+        self.future = None
         self.pool.shutdown(wait=False, cancel_futures=True)

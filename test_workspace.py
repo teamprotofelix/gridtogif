@@ -220,6 +220,85 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(app.format_combo.winfo_ismapped())
         self.assertEqual(len(app.work.items), 1)
 
+    def test_sequence_timing_reuses_frames_and_changed_source_blocks_save(self):
+        from sequence_panel import load_image
+        self.app.tabs[2].invoke()
+        seq = self.app.sequence
+        files = [self.folder / f'{i}.png' for i in range(16)]
+        for i, path in enumerate(files):
+            Image.new('RGB', (32, 32), (i, 0, 0)).save(path)
+        with patch('sequence_panel.load_image', wraps=load_image) as load:
+            seq.add(files)
+            self.wait_sequence()
+            self.assertEqual(load.call_count, 16)
+            load.reset_mock()
+            frames = seq.frames
+            seq.toggle()
+            for duration in range(200, 1200, 10):
+                seq.duration.set(str(duration))
+                seq.repeat.set('한 번만' if duration % 20 else '무한 반복')
+            self.assertIsNotNone(seq.timer)
+            self.assertIs(seq.frames, frames)
+            self.assertIn('19.04초', seq.status['text'])
+            self.assertIn('한 번만', seq.status['text'])
+            seq.duration.set('')
+            self.assertIsNone(seq.timer)
+            self.assertTrue(seq.save_btn.instate(['disabled']))
+            seq.duration.set('200')
+            self.assertTrue(seq.save_btn.instate(['!disabled']))
+            seq.reverse()
+            self.wait_sequence()
+            self.assertIs(seq.frames[0], frames[-1])
+            self.assertEqual(load.call_count, 0)
+            Image.new('RGB', (10, 11), 'green').save(files[0])
+            dest = self.folder / 'blocked.gif'
+            with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+                    patch('app.messagebox.showwarning') as warning:
+                seq.save_btn.invoke()
+                self.wait_batch()
+                warning.assert_called_once()
+                self.assertIn(files[0].name, warning.call_args.args[1])
+            self.assertFalse(dest.exists())
+            self.wait_sequence()
+            self.assertEqual(load.call_count, 1)
+
+    def test_sequence_superseded_decode_and_shutdown(self):
+        from threading import Event
+        from sequence_panel import load_image
+        seq = self.app.sequence
+        started, release = Event(), Event()
+
+        def slow(path):
+            started.set()
+            release.wait(3)
+            return load_image(path)
+
+        with patch('sequence_panel.load_image', side_effect=slow):
+            seq.add(self.paths)
+            seq.after_cancel(seq.pending)
+            seq.prepare()
+            try:
+                self.assertTrue(started.wait(2))
+                seq.reverse()
+            finally:
+                release.set()
+            self.wait_sequence()
+            self.assertEqual(seq.frames[0].getpixel((0, 0)), (0, 0, 255))
+            started.clear()
+            release.clear()
+            seq.bg.set('검정색')
+            seq.after_cancel(seq.pending)
+            seq.prepare()
+            late = seq.future
+            try:
+                self.assertTrue(started.wait(2))
+                seq.shutdown()
+                self.assertTrue(seq.stop.is_set())
+            finally:
+                release.set()
+            self.assertIsNone(late.result(timeout=3))
+            self.assertIsNone(seq.future)
+
     def test_sequence_tab_export_and_isolation(self):
         app = self.app
         app.add_files(self.paths[:1])
