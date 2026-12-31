@@ -158,8 +158,12 @@ def validate_output(layout, order, duration, max_side):
         raise ValueError('유효한 프레임이 없습니다.')
     if not 20 <= duration <= 10000 or duration % 10:
         raise ValueError('프레임 시간은 20~10000ms, 10ms 단위여야 합니다.')
-    size = output_size(layout.size, max_side)
-    if max(size) > 65535 or size[0] * size[1] * len(order) > 160_000_000:
+    return validate_canvas(layout.size, len(order), max_side)
+
+
+def validate_canvas(source_size, count, max_side):
+    size = output_size(source_size, max_side)
+    if max(size) > 65535 or size[0] * size[1] * count > 160_000_000:
         raise OutputLimitError('프레임이 너무 큽니다. 최대 출력 크기를 줄여 주세요.')
     return size
 
@@ -192,11 +196,11 @@ def publish_new(temp, target):
         os.link(temp, target)
 
 
-def _frames(image, layout, order, size, background, duration, progress):
+def timed_frames(images, count, duration, progress):
     previous = None
     elapsed = 0
-    for n, i in enumerate(order, 1):
-        frame = make_frame(image, layout.boxes[i], size, background, canvas=layout.size if layout.irregular else None).quantize(
+    for n, image in enumerate(images, 1):
+        frame = image.quantize(
             colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
         # GIF stores a 16-bit delay in hundredths of a second.
         if previous is not None and (elapsed + duration > 655350 or frame != previous):
@@ -205,13 +209,19 @@ def _frames(image, layout, order, size, background, duration, progress):
         previous = frame
         elapsed += duration
         if progress:
-            progress(n, len(order))
+            progress(n, count)
     yield previous, elapsed
 
 
 def write_gif(image, layout, order, temp, duration, max_side, infinite, background, progress):
     size = validate_output(layout, order, duration, max_side)
-    frames = _frames(image, layout, order, size, background, duration, progress)
+    images = (make_frame(image, layout.boxes[i], size, background,
+                         canvas=layout.size if layout.irregular else None) for i in order)
+    encode_gif(temp, timed_frames(images, len(order), duration, progress), infinite)
+    return size
+
+
+def encode_gif(temp, frames, infinite):
     # Write individual full frames so Pillow cannot recombine split delays.
     with temp.open('wb') as stream:
         for index, (frame, delay) in enumerate(frames):
@@ -224,7 +234,6 @@ def write_gif(image, layout, order, temp, duration, max_side, infinite, backgrou
             stream.writelines(GifImagePlugin.getdata(
                 frame, duration=delay, disposal=2, include_color_table=index > 0))
         stream.write(b';')
-    return size
 
 
 def save_gif(image, layout, order, path, duration=200, max_side=0,

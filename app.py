@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
 from gif_grid import Collage, grid_layout, load_image, save_gif, single_destination
 from collage_editor import CollageEditor
+from sequence_panel import SequencePanel
 from guides import Assessment, Confidence, assess_collage, assess_grid, assess_unified, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
@@ -19,7 +20,7 @@ from worklist import GridOverride, WorkList, folder_images
 from review_files import SUFFIX, match_reviews, save_reviews
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
-OUTPUTS = {'GIF': 'gif', '개별 사진': 'photos', 'GIF + 사진': 'both'}
+OUTPUTS = {'GIF': 'gif', '개별 사진': 'photos'}
 
 BG = '#141a24'
 PANEL = '#202938'
@@ -453,9 +454,9 @@ class App:
         for key in ('output', 'photo_format'):
             self.vars[key].trace_add('write', self.sync_output)
         self.sync_output()
-        self.root.bind('<Control-n>', lambda e: self.new_project())
-        self.root.bind('<Control-s>', lambda e: self.manual_btn.invoke())
-        self.root.bind('<Control-Shift-Delete>', lambda e: self.clear())
+        self.root.bind('<Control-n>', lambda e: self.sequence.clear(True) if self.composing else self.new_project())
+        self.root.bind('<Control-s>', lambda e: self.sequence.save() if self.composing else self.manual_btn.invoke())
+        self.root.bind('<Control-Shift-Delete>', lambda e: self.sequence.clear() if self.composing else self.clear())
         self.tree.bind('<Delete>', lambda e: self.remove() if not e.state & 5 else None)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self.root.bind('<Destroy>', self.on_destroy, add=True)
@@ -505,7 +506,18 @@ class App:
                             width=width, state='readonly')
 
     def build(self):
-        outer = ttk.Frame(self.root, padding=16)
+        tabs = ttk.Frame(self.root, padding=(16, 10, 16, 0))
+        tabs.pack(fill='x')
+        self.task = tk.StringVar(self.root, 'GIF')
+        self.tabs = []
+        for key, title in [('GIF', '콜라주 → GIF 생성'), ('개별 사진', '콜라주 → 개별 사진 분할'),
+                           ('묶기', '개별 사진 → GIF 생성')]:
+            tab = ttk.Radiobutton(tabs, text=title, style='Toolbutton', value=key,
+                                  variable=self.task, command=self.switch_task)
+            tab.pack(side='left', fill='x', expand=True, padx=2)
+            self.tabs.append(tab)
+        self.sequence = SequencePanel(self.root, self.lock_sequence)
+        outer = self.collage_panel = ttk.Frame(self.root, padding=(16, 8, 16, 10))
         outer.pack(fill='both', expand=True)
         top = ttk.Frame(outer)
         top.pack(fill='x', pady=(0, 8))
@@ -545,15 +557,6 @@ class App:
 
         output = ttk.Frame(outer)
         output.pack(side='bottom', fill='x', pady=(6, 0))
-        ttk.Label(output, text='저장 방식', foreground=ACCENT).pack(side='left')
-        self.output_combo = self.combo(output, 'output', list(OUTPUTS), 12)
-        self.output_combo.pack(side='left', padx=(6, 14))
-        ttk.Label(output, text='사진 형식').pack(side='left')
-        self.format_combo = self.combo(output, 'photo_format', ['PNG', 'JPG'], 5)
-        self.format_combo.pack(side='left', padx=(6, 14))
-        ttk.Label(output, text='JPG 품질').pack(side='left')
-        self.quality_spin = self.spin(output, 'quality', 1, 100, width=4)
-        self.quality_spin.pack(side='left', padx=6)
         self.detection = tk.StringVar(self.root, DETECTION_NAMES[None])
         self.detection_combo = ttk.Combobox(output, textvariable=self.detection, state='readonly',
                                             values=list(DETECTION_NAMES.values()), width=10)
@@ -572,8 +575,6 @@ class App:
         self.folder_btn = ttk.Button(recovery, text='결과 폴더 열기', width=-1, command=self.open_results)
         self.stop_btn = ttk.Button(recovery, text='현재 파일 완료 후 중지', width=-1,
                                    command=self.stop_batch)
-        for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
-            button.pack(side='left', padx=(0, 5))
         self.reviewed_btn = ttk.Button(recovery, width=-1, command=self.save_reviewed)
         self.destination = ttk.Label(recovery, style='Muted.TLabel', width=1)
         self.destination.pack(side='left', fill='x', expand=True)
@@ -602,19 +603,35 @@ class App:
         ttk.Label(line,text='외곽 (px)').pack(side='left'); self.spin(line,'outer',0,2000).pack(side='left',padx=(5,12))
         ttk.Label(line,text='격자 간격 (px)').pack(side='left'); self.gutter_spin=self.spin(line,'gutter',0,2000); self.gutter_spin.pack(side='left',padx=5)
         ttk.Checkbutton(grid,text='내부 격자선도 제거',variable=self.trim).pack(anchor='w')
-        line = ttk.Frame(anim); line.pack(fill='x')
-        ttk.Label(line,text='프레임 시간(ms)').pack(side='left'); self.spin(line,'duration',20,10000,10).pack(side='left',padx=(5,12))
-        self.combo(line,'loop',['무한 반복','한 번만'],9).pack(side='left')
-        line = ttk.Frame(anim); line.pack(fill='x',pady=6)
-        ttk.Label(line,text='순서').pack(side='left'); self.combo(line,'direction',['가로 우선','세로 우선'],10).pack(side='left',padx=(5,8))
+        self.timing = ttk.Frame(anim)
+        ttk.Label(self.timing, text='프레임 시간(ms)').pack(side='left')
+        self.spin(self.timing, 'duration', 20, 10000, 10).pack(side='left', padx=(5,12))
+        self.combo(self.timing, 'loop', ['무한 반복','한 번만'], 9).pack(side='left')
+        self.photo_row = ttk.Frame(anim)
+        ttk.Label(self.photo_row, text='사진 형식').pack(side='left')
+        self.format_combo = self.combo(self.photo_row, 'photo_format', ['PNG', 'JPG'], 5)
+        self.format_combo.pack(side='left', padx=6)
+        self.quality_label = ttk.Label(self.photo_row, text='JPG 품질')
+        self.quality_spin = self.spin(self.photo_row, 'quality', 1, 100, width=4)
+        line = self.order_row = ttk.Frame(anim)
+        line.pack(fill='x', pady=6)
+        ttk.Label(line,text='순서').pack(side='left')
+        self.combo(line,'direction',['가로 우선','세로 우선'],10).pack(side='left',padx=(5,8))
         ttk.Checkbutton(line,text='역순',variable=self.reverse).pack(side='left')
-        ttk.Checkbutton(line,text='왕복',variable=self.pingpong).pack(side='left',padx=6)
-        line = ttk.Frame(anim); line.pack(fill='x',pady=(0,6))
-        ttk.Label(line,text='사용 장수').pack(side='left'); self.spin(line,'limit',0,144,width=3).pack(side='left',padx=(5,5))
-        ttk.Label(line,text='최대 변').pack(side='left',padx=(10,0)); self.spin(line,'max_side',0,8192,64).pack(side='left',padx=5)
-        line = ttk.Frame(anim); line.pack(fill='x')
-        ttk.Label(line,text='0 = 전체 사용 / 원본 크기    배경',style='Muted.TLabel').pack(side='left',padx=(0,8))
-        self.combo(line,'background',['흰색','검정색'],7).pack(side='left')
+        self.bounce = ttk.Checkbutton(line,text='왕복',variable=self.pingpong)
+        line = ttk.Frame(anim)
+        line.pack(fill='x', pady=(0,6))
+        ttk.Label(line,text='사용 장수').pack(side='left')
+        self.spin(line,'limit',0,144,width=3).pack(side='left',padx=5)
+        ttk.Label(line, text='0 = 전체', style='Muted.TLabel').pack(side='left')
+        self.scale_row = ttk.Frame(line)
+        ttk.Label(self.scale_row,text='최대 변').pack(side='left')
+        self.spin(self.scale_row,'max_side',0,8192,64).pack(side='left',padx=5)
+        self.background_row = ttk.Frame(anim)
+        ttk.Label(self.background_row, text='배경').pack(side='left', padx=(0,8))
+        self.combo(self.background_row,'background',['흰색','검정색'],7).pack(side='left')
+        self.size_hint = ttk.Label(self.background_row, style='Muted.TLabel')
+        self.size_hint.pack(side='left', padx=6)
         self.field_error = ttk.Label(opts, foreground='#ffb995')
         self.field_error.grid(row=1, column=0, columnspan=2, sticky='w')
         self.field_error.grid_remove()
@@ -658,8 +675,11 @@ class App:
         modes.pack(fill='x', pady=(0, 6))
         self.mode = tk.StringVar(value='나란히')
         for name in ('원본', '재생', '나란히'):
-            ttk.Radiobutton(modes, text=name, variable=self.mode, value=name,
-                            command=self.show_mode, style='Toolbutton').pack(side='left', padx=2)
+            option = ttk.Radiobutton(modes, text=name, variable=self.mode, value=name,
+                                      command=self.show_mode, style='Toolbutton')
+            option.pack(side='left', padx=2)
+            if name == '재생':
+                self.frame_mode = option
         self.adjust_btn = ttk.Button(modes, text='100% · 이 파일만 조정', width=-1,
                                      command=self.adjust_current)
         self.adjust_btn.pack(side='right')
@@ -671,6 +691,8 @@ class App:
             button.pack(side='left', padx=(0, 3))
             if title == '일시정지':
                 self.play_btn = button
+            elif title == '다음':
+                self.next_btn = button
         self.frame_label = ttk.Label(bottom, text='—', style='Muted.TLabel')
         self.frame_label.pack(side='right')
         panels = ttk.Frame(preview)
@@ -867,7 +889,7 @@ class App:
         settings = preset.settings
         for key in self.fields:
             self.vars[key].set(str(getattr(settings, key)))
-        self.vars['output'].set(next(name for name, mode in OUTPUTS.items() if mode == settings.output))
+        self.vars['output'].set('개별 사진' if settings.output == 'photos' else 'GIF')
         self.vars['photo_format'].set(settings.photo_format)
         self.vars['direction'].set('세로 우선' if settings.column_first else '가로 우선')
         self.vars['loop'].set('무한 반복' if settings.infinite else '한 번만')
@@ -984,7 +1006,8 @@ class App:
         self.single_item = None
         if reset:
             for key, value in self.defaults.items():
-                self.vars[key].set(value)
+                if key != 'output':
+                    self.vars[key].set(value)
             self.reverse.set(False)
             self.pingpong.set(False)
             self.trim.set(True)
@@ -1053,15 +1076,61 @@ class App:
                 self.render(item)
             self.update_controls()
 
+    @property
+    def composing(self):
+        return self.task.get() == '묶기'
+
+    def lock_sequence(self, busy):
+        self.busy = busy
+        self.update_controls()
+
+    def switch_task(self):
+        self.cancel_timer()
+        if self.composing:
+            self.collage_panel.pack_forget()
+            self.sequence.pack(fill='both', expand=True)
+        else:
+            self.sequence.pause()
+            self.sequence.pack_forget()
+            self.collage_panel.pack(fill='both', expand=True)
+            self.vars['output'].set(self.task.get())
+
     def sync_output(self, *_):
-        photos = self.vars['output'].get() != 'GIF'
+        output = self.vars['output'].get()
+        if not self.composing:
+            self.task.set(output)
+        photos = output == '개별 사진'
         jpg = photos and self.vars['photo_format'].get() == 'JPG'
+        self.anim_opts.configure(text='사진 설정' if photos else 'GIF 설정')
+        self.frame_mode.configure(text='사진' if photos else '재생')
         self.format_combo.configure(state='readonly' if photos else 'disabled')
         self.quality_spin.configure(state='normal' if jpg else 'disabled')
-        self.output_hint.configure(text='사진은 원본 크기' if photos and not self.compact else '')
+        self.size_hint.configure(text='투명 영역 채우기' if photos else '최대 변 0 = 원본 크기')
+        self.output_hint.configure(text='사진은 각 영역의 원본 크기로 저장합니다.' if photos
+                                   else '자동 저장은 원본을 분석하고 수동 저장은 현재 설정을 사용합니다.')
+        for widget in (self.photo_row, self.timing, self.scale_row, self.bounce,
+                       self.background_row, self.quality_label, self.quality_spin, self.play_btn):
+            widget.pack_forget()
+        (self.photo_row if photos else self.timing).pack(fill='x', before=self.order_row)
+        if jpg:
+            self.quality_label.pack(side='left')
+            self.quality_spin.pack(side='left', padx=6)
+        if not photos:
+            self.scale_row.pack(side='left', padx=8)
+            self.bounce.pack(side='left', padx=6)
+            self.play_btn.pack(side='left', before=self.next_btn, padx=(0,3))
+        if not photos or jpg:
+            self.background_row.pack(fill='x')
+        if photos:
+            self.cancel_timer()
+            self.playing = False
+        elif _ and _[0] == str(self.vars['output']):
+            self.playing = True
         self.update_controls()
 
     def update_controls(self):
+        for tab in self.tabs:
+            tab.state(["disabled" if self.busy else "!disabled"])
         pending = len(self.work.pending_reviews)
         if pending:
             self.list_title.pack_forget()
@@ -1075,14 +1144,17 @@ class App:
         ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
         self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
                                   text='100% · 이 파일만 조정' if self.image is not None else '이 파일만 조정')
+        self.preset_btn.configure(state='disabled' if self.busy else 'normal')
         if not self.busy:
             self.manual_btn.configure(text='이 파일 수동 저장…')
         self.manual_btn.configure(state='normal' if ready and self.layout and not self.busy else 'disabled')
         total = len(self.work.items)
         if total < 2:
+            self.auto_batch_btn.pack_forget()
             self.save_btn.pack_forget()
         elif not self.save_btn.winfo_manager():
             self.save_btn.pack(side='right', after=self.manual_btn, padx=5)
+            self.auto_batch_btn.pack(side='right', after=self.auto_save_btn, padx=(0, 6))
         checked = len(self.work.checked)
         self.auto_batch_btn.configure(text=f'체크 {checked}장 자동 저장…',
                                       state='normal' if checked and not self.busy else 'disabled')
@@ -1104,6 +1176,12 @@ class App:
         self.retry_btn.configure(text=f'실패만 재시도 {len(retry)}')
         self.folder_btn.configure(state='normal' if self.folder else 'disabled')
         if not self.busy:
+            for button, visible in ((self.resume_btn, resume), (self.retry_btn, retry),
+                                    (self.all_btn, total > 1), (self.folder_btn, self.folder and total)):
+                if visible and not button.winfo_manager():
+                    button.pack(side='left', before=self.destination, padx=(0, 5))
+                elif not visible:
+                    button.pack_forget()
             self.destination.configure(text=str(self.folder or ''))
         self.count.configure(text=f'체크 {checked}/{total}장 · 오류 {errors}장')
         for index, button in enumerate(self.actions):
@@ -1137,7 +1215,9 @@ class App:
         if not item:
             self.status.configure(text='이미지를 추가해 주세요.')
             return
-        self.playing = True
+        self.playing = self.vars['output'].get() == 'GIF'
+        # Settle conditional action rows before measuring the two preview canvases.
+        self.workspace.update_idletasks()
         self.refresh()
 
     def reset_preview(self):
@@ -1158,6 +1238,8 @@ class App:
         v = dict(rows=1, cols=1, outer=0, gutter=0) if automatic else {}
         output = OUTPUTS[self.vars['output'].get()]
         photo_format = self.vars['photo_format'].get()
+        if output == 'photos':
+            v.update(duration=200, max_side=0)
         for key in labels.keys() - v.keys():
             self.fields[key].state(['!invalid'])
         for key in labels:
@@ -1269,7 +1351,7 @@ class App:
         self.status.configure(text=text)
         self.play_btn.configure(state='normal', text='일시정지' if self.playing else '재생')
         self.cancel_timer()
-        if self.playing:
+        if self.playing and not self.composing and self.vars['output'].get() == 'GIF':
             self.timer = self.root.after(duration, self.tick)
 
     def draw_source(self, image, coords):
@@ -1311,7 +1393,10 @@ class App:
 
     def restart(self):
         if not self.preview_frames: return
-        self.index=0; self.playing=True; self.cancel_timer(); self.show_frame()
+        self.index=0; self.cancel_timer(); self.show_frame()
+        if self.vars['output'].get() == '개별 사진':
+            return
+        self.playing=True
         self.play_btn.configure(text='일시정지')
         self.timer=self.root.after(self.preview_duration,self.tick)
 
@@ -1574,7 +1659,7 @@ class App:
         self.frame_status.configure(text='')
         self.show_progress_panel()
         self.stop_btn.configure(state='normal', text='현재 파일 완료 후 중지')
-        self.stop_btn.pack(side='left', before=self.resume_btn, padx=(0, 5))
+        self.stop_btn.pack(side='left', before=self.destination, padx=(0, 5))
         for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
             button.pack_forget()
         for job in jobs:
@@ -1646,8 +1731,6 @@ class App:
         self.show_progress('비정상 종료' if failure else prefix)
         self.busy = False
         self.stop_btn.pack_forget()
-        for button in (self.resume_btn, self.retry_btn, self.all_btn, self.folder_btn):
-            button.pack(side='left', before=self.destination, padx=(0, 5))
         self.update_controls()
         if self.current in self.batch_ids and self.work.items[self.current].state == '완료':
             # A repaired source may have replaced a file that failed to preview.
@@ -1656,6 +1739,7 @@ class App:
             messagebox.showerror('저장 작업 중단', f'처리 결과를 확인한 후 다시 시도하세요.\n{failure}')
 
     def poll(self):
+        self.sequence.poll()
         result = self.worker.take()
         if result is not None:
             try:
@@ -1702,6 +1786,7 @@ class App:
 
     def on_destroy(self, event):
         if event.widget == self.root:
+            self.sequence.shutdown()
             self.worker.close()
 
     def close(self):
