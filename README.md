@@ -395,3 +395,38 @@ py -3.13 -m venv .venv
 ```
 
 결과는 `dist/GridToGIF-Windows-x64.zip`과 같은 이름의 JSON 보고서입니다. 자동 검사는 ZIP을 임시 한글 경로에 풀고 Python과 Tcl/Tk 관련 환경 변수 및 PATH를 정리한 뒤 실행합니다. Tk 배율별로 새 프로세스에서 두 창 크기와 네 작업을 확인합니다. 시작 시간은 실행 요청부터 첫 Tk 화면 갱신까지이며 압축 해제 시간은 제외합니다.
+
+### 자동 인식 원인 분석과 버전 비교 (개발용)
+
+저장소에서 다음 명령을 실행합니다. 새 폴더와 새 보고서 이름을 사용하세요. 새 검증용 장면을 만들 때는 공개해도 되는 다른 난수 시드로 바꿉니다.
+
+```console
+python generate_pairs.py diagnostic-data --seed reserve35
+python evaluate_unified.py diagnostic-data/cases.json dev --output diagnostic-data/before.json
+```
+
+코드를 변경한 뒤 같은 자료에 대해 실행합니다.
+
+```console
+python evaluate_unified.py diagnostic-data/cases.json dev --baseline diagnostic-data/before.json --verify --output diagnostic-data/after.json
+```
+
+- `dev`는 기존 60건과 추가 JPEG 120건입니다. `validation`은 독립적인 합성 콜라주 30장과 창틀 30장입니다. 검증 결과를 보고 조정했다면 다음 검증에는 새 장면을 사용하세요.
+- `collages`와 `controls`는 콜라주와 일반 사진을 구분합니다. `counts`는 파일 수, `source_rates`는 원본마다 동일 가중치를 준 비율입니다. 일반 사진의 `wrong`은 잘못된 자동 분할입니다.
+- `cases[].stages`에는 실제로 시도한 격자, 여백 기반 콜라주, 사진 경계, 채택 후보, 최종 판정과 사유가 순서대로 표시됩니다. 중간에 탈락한 사각형은 저장 대상이 아닙니다. `elapsed_ms`는 읽기와 내보내기를 제외한 인식 시간입니다.
+- `edges_px`는 예측 순서대로 각 영역의 왼쪽·위·오른쪽·아래 오차를 기록합니다. 양수는 정답 바깥으로 더 포함한 폭, 음수는 잘려 나간 폭입니다. `excess_px`와 `lost_px`는 각각 최대 폭입니다. 좌표만으로 초과 영역이 실제 구분선인지 알 수는 없습니다. 장수가 다르거나 최대 겹침으로 일대일 대응이 안 되면 오차와 순서가 `null`입니다. `max_error`는 기존 순서 기준 최대 좌표 오차입니다.
+- `comparison`은 판정 전환 수와 판정 또는 좌표가 바뀐 파일을 보여 줍니다. 새 보고서는 원본 픽셀 지문과 정답, 그룹, 분할을 대조합니다. 예전 보고서는 지문이 없어 `legacy`가 참으로 표시됩니다. `--verify`는 자동 판정된 파일의 미리보기, 실제 PNG와 GIF를 임시 폴더에서 검사합니다. 오분할도 예측대로 저장됐는지 검사하므로 정확도는 별도로 확인하세요.
+
+#### 직접 확정한 보정 좌표 사용하기
+
+본인이 평가에 사용하기로 한 원본과 검토 파일만 로컬 폴더에 준비합니다. 다음 예시처럼 원본과 같은 폴더에 UTF-8 형식으로 `cases.json`을 만듭니다.
+
+```json
+[{"file":"여행.png","source":"trip","group":"trip","split":"dev","reviewed":true}]
+```
+
+```console
+python evaluate_unified.py cases.json dev --confirmed-reviews trip.gridreview.json --output report.json
+```
+
+명시한 개발용 항목만 검토 파일에서 이름과 픽셀 지문을 모두 대조해 읽습니다. 일반 항목에는 `reviewed` 대신 `boxes`에 순서대로 [왼쪽, 위, 오른쪽 끝 제외, 아래 끝 제외] 좌표 목록을 넣습니다. 분할하면 안 되는 사진은 빈 목록을 씁니다. 같은 원본의 모든 변형은 같은 `source`, 장면을 공유하는 쌍은 같은 `group`으로 지정하세요. 원본이나 그룹이 개발과 검증에 겹치면 실행을 중단합니다. 보고서에 파일명, 좌표와 지문이 포함되므로 비공개로 보관하세요.
