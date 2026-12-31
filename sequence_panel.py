@@ -194,13 +194,16 @@ class SequencePanel(ttk.Frame):
         settings = ttk.LabelFrame(self, text='GIF 설정', padding=8)
         settings.pack(fill='x')
         self.inputs = []
+        self.input_labels = []
         for i, (title, var, values) in enumerate([
                 ('사진당 시간(ms)', self.duration, (20, 10000, 10)),
                 ('반복', self.repeat, ('무한 반복', '한 번만')),
                 ('최대 변(px)', self.limit, (0, 8192, 64)),
                 ('배경', self.bg, ('흰색', '검정색'))]):
             row, col = divmod(i, 2)
-            ttk.Label(settings, text=title).grid(row=row, column=col*2, sticky='w', pady=4)
+            label = ttk.Label(settings, text=title)
+            label.grid(row=row, column=col*2, sticky='w', pady=4)
+            self.input_labels.append(label)
             if len(values) == 3:
                 field = ttk.Spinbox(settings, from_=values[0], to=values[1], increment=values[2],
                                     textvariable=var, width=7)
@@ -216,6 +219,8 @@ class SequencePanel(ttk.Frame):
         self.pin.grid(row=2, column=0, columnspan=2, sticky='w')
         self.size_note = ttk.Label(settings, style='Muted.TLabel')
         self.size_note.grid(row=2, column=2, columnspan=2, sticky='w')
+        self.stacked = None
+        settings.bind('<Configure>', self.fit_settings)
         bar = ttk.Frame(self)
         bar.pack(side='bottom', fill='x', pady=(8, 0))
         self.play = self.button(bar, '재생', self.toggle)
@@ -225,6 +230,22 @@ class SequencePanel(ttk.Frame):
         self.canvas.pack(fill='both', expand=True, pady=(10, 0))
         self.canvas.bind('<Configure>', lambda e: self.draw())
         self.refresh()
+
+    def fit_settings(self, event):
+        # Compute the width of the two-column layout even while stacked.
+        widths = [w.winfo_reqwidth() for w in self.input_labels]
+        fields = [w.winfo_reqwidth() for w in self.inputs]
+        wide = sum(max(widths[i::2]) + max(fields[i::2]) + 18 for i in range(2)) + 24
+        stacked = event.width < wide
+        if self.stacked == stacked:
+            return
+        self.stacked = stacked
+        for i, (label, field) in enumerate(zip(self.input_labels, self.inputs)):
+            row, col = (i, 0) if stacked else divmod(i, 2)
+            label.grid_configure(row=row, column=2*col)
+            field.grid_configure(row=row, column=2*col+1, padx=(4, 0) if stacked else (6, 12))
+        self.pin.grid_configure(row=4 if stacked else 2)
+        self.size_note.grid_configure(row=5 if stacked else 2, column=0 if stacked else 2)
 
     def button(self, row, title, command):
         button = ttk.Button(row, text=title, command=command, width=-1)
