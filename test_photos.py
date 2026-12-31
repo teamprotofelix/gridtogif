@@ -37,7 +37,7 @@ class PhotoTests(unittest.TestCase):
         result = self.export(column_first=True, reverse=True, limit=4)
         self.assertEqual(result.state, '완료', result.error)
         self.assertEqual(self.source.read_bytes(), before)
-        self.assertEqual(len(list(result.result.iterdir())), 4)
+        self.assertEqual(len(result.photo_paths), 4)
         for n, index in enumerate((5, 2, 4, 1), 1):
             with Image.open(result.result / f'사진_{n:03d}.png') as photo:
                 self.assertEqual(photo.size, (48, 38))
@@ -60,23 +60,55 @@ class PhotoTests(unittest.TestCase):
         tables = []
         for quality, background, expected in [(95, 'white', 255), (70, 'black', 0)]:
             result = self.export(photo_format='JPG', quality=quality, background=background)
-            self.assertEqual(len(list(result.result.glob('*.jpg'))), 6)
-            with Image.open(result.result / '사진_001.jpg') as photo:
+            self.assertEqual(len(result.photo_paths), 6)
+            with Image.open(result.photo_paths[0]) as photo:
                 self.assertEqual((photo.format, photo.size), ('JPEG', (48, 38)))
                 # JPEG quantization can move a flat channel by one level.
                 for channel in photo.getpixel((12, 12)):
                     self.assertAlmostEqual(channel, expected, delta=2)
                 tables.append(photo.quantization)
         self.assertNotEqual(*tables)
-        self.assertEqual(result.result.name, '사진_photos_2')
-        self.assertTrue((self.folder / '사진_photos' / '사진_001.jpg').is_file())
+        self.assertEqual(result.photo_paths[0], self.folder / '사진_2_001.jpg')
+        self.assertTrue((self.folder / '사진_001.jpg').is_file())
 
-    def test_concurrent_folder_claims(self):
+    def test_concurrent_prefix_claims(self):
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda _: self.export(), range(2)))
-        self.assertEqual(len({r.result for r in results}), 2)
+        self.assertTrue(set(results[0].photo_paths).isdisjoint(results[1].photo_paths))
         for result in results:
-            self.assertEqual(len(list(result.result.glob('*.png'))), 6)
+            self.assertEqual(result.result, self.folder)
+            self.assertEqual(len(result.photo_paths), 6)
+            self.assertTrue(all(p.is_file() for p in result.photo_paths))
+
+    def test_late_collision_renumbers_whole_set(self):
+        existing = self.folder / '사진_004.png'
+        existing.write_bytes(b'original')
+        result = self.export()
+        self.assertEqual(result.photo_paths, tuple(self.folder / f'사진_2_{n:03d}.png'
+                                                   for n in range(1, 7)))
+        self.assertEqual(existing.read_bytes(), b'original')
+        self.assertFalse(any(p.is_dir() for p in self.folder.iterdir()))
+
+    def test_small_automatic_photos_and_gif_share_cuts(self):
+        from test_unified import scenes
+        boxes = [(x, y, x+180, y+180) for y in (0, 180) for x in (0, 180)]
+        image = scenes(boxes).resize((96, 96), Image.Resampling.NEAREST)
+        image.save(self.source)
+        results = []
+        for output in ('photos', 'gif'):
+            settings = replace(self.settings, output=output, pingpong=False)
+            job = Job('item', self.source, settings, self.folder, automatic=True, collage=None)
+            result = process(job, self.updates.append)
+            self.assertEqual(result.state, '완료', result.cause)
+            results.append(result)
+        photos, gif = results
+        self.assertEqual(photos.job.settings.measured, gif.job.settings.measured)
+        with Image.open(gif.result) as animation:
+            self.assertEqual(animation.n_frames, 4)
+        self.assertEqual(len(photos.photo_paths), 4)
+        for path, (x, y) in zip(photos.photo_paths, [(0, 0), (48, 0), (0, 48), (48, 48)]):
+            with Image.open(path) as tile:
+                self.assertEqual(tile.convert('RGB').tobytes(), image.crop((x, y, x+48, y+48)).tobytes())
 
     def test_encode_and_publish_failure_cleanup(self):
         with patch('batch.write_gif', side_effect=OSError('full')):

@@ -21,6 +21,13 @@ def scenes(boxes):
 
 
 class UnifiedTests(unittest.TestCase):
+    def test_one_pixel_borders_on_small_tiles(self):
+        from test_measured import sheet
+        image, boxes = sheet((1,), (1,), (1, 1, 1, 1), (6, 6))
+        result = assess_unified(image)
+        self.assertIs(result.confidence, Confidence.HIGH)
+        self.assertEqual(result.grid.layout(image.size, 2, 2).boxes, boxes)
+
     def test_no_gap_and_offset_midpoint(self):
         boxes = tuple((x, y, r, b) for y, b in [(0, 179), (179, 360)]
                       for x, r in [(0, 180), (180, 360)])

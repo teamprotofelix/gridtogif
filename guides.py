@@ -172,7 +172,7 @@ def _content_intervals(lines, bands, color):
     ends = [a for a, _, _ in bands] + [len(lines)-last]
     spans = tuple(zip(starts, ends))
     sizes = [b-a for a, b in spans]
-    if min(sizes) < 8 or max(sizes)-min(sizes) > 1:
+    if min(sizes) < 4 or max(sizes)-min(sizes) > 1:
         return None
     gap = min(b-a for a, b, _ in bands)
     if _hidden_dividers(lines, spans, color, gap):
@@ -487,7 +487,7 @@ def _seams(image, box, vertical):
     """Locate abrupt, long transitions without assuming a solid gutter colour."""
     x, y, r, b = box
     length, cross = (r-x, b-y) if vertical else (b-y, r-x)
-    if length < 128 or cross < 64:
+    if length < 56 or cross < 24:
         return ()
     # Keep full resolution across the seam, sample along it. Pillow performs
     # the pixel arithmetic in C even for large source images.
@@ -504,13 +504,19 @@ def _seams(image, box, vertical):
 
     strength = profile(delta)
     support = profile(delta.point(lambda v: 255 if v >= 18 else 0))
-    margin = max(48, length//14)
+    margin = max(24, length//14)
     hits = []
     for i in range(margin, length-margin):
         if strength[i] < 38 or support[i] < 195:
             continue
         nearby = strength[i-12:i-3] + strength[i+4:i+13]
-        if strength[i] < 3 * sorted(nearby)[len(nearby)//2]:
+        # Downsampling blends a seam into its neighbours. Relax local contrast
+        # only near common divisions, still requiring high support along the cut.
+        aligned = box == (0, 0, *image.size) and length <= 480 and any(
+            abs(i - round(i*n/length)*length/n) <= 2 for n in (2, 3, 4))
+        # Short cuts need stronger evidence away from those divisions.
+        contrast = 1.75 if aligned else (4 if cross < 96 else 3)
+        if strength[i] < contrast * sorted(nearby)[len(nearby)//2]:
             continue
         if hits and i-hits[-1][1] <= 2:
             hits[-1] = (hits[-1][0], i)
@@ -538,7 +544,7 @@ def _seams(image, box, vertical):
 def _scene_layout(image):
     """Try edge-to-edge photo sheets and T junctions on opaque inputs."""
     w, h = image.size
-    if min(w, h) < 128 or w*h > 40_000_000 or max(w, h) > 65535:
+    if min(w, h) < 56 or w*h > 40_000_000 or max(w, h) > 65535:
         return None
     if image.getchannel('A').getextrema()[0] != 255:
         return None
@@ -567,7 +573,7 @@ def _scene_layout(image):
         return None
     for box in boxes:
         x, y, r, b = box
-        if min(r-x, b-y) < 48:
+        if min(r-x, b-y) < 24:
             return None
         sample = image.resize((32, 32), Image.Resampling.NEAREST, box=box)
         if max(ImageStat.Stat(sample).stddev[:3]) < 15:
@@ -592,9 +598,18 @@ def assess_unified(image):
     if collage.confidence is Confidence.REVIEW:
         # Soft white gutters can yield a low-contrast mask. Only accept
         # when independent edge measurements confirm every rectangle.
-        if not scene or not isinstance(scene.grid, MeasuredGrid):
+        if not scene:
             return collage
         measured = scene.grid
+        if isinstance(measured, Collage):
+            pairs = list(zip(measured.boxes, collage.grid.boxes))
+            if (len(measured.boxes) != len(collage.grid.boxes)
+                    or any(abs(u-v) > 2 for a, b in pairs for u, v in zip(a, b))):
+                return collage
+            trimmed = tuple((max(a[0], b[0]), max(a[1], b[1]),
+                             min(a[2], b[2]), min(a[3], b[3])) for a, b in pairs)
+            return Assessment(Confidence.HIGH, '사진 경계와 여백 위치가 일치합니다.',
+                              Collage(image.size, trimmed))
         boxes = measured.layout(image.size, *measured.dimensions).boxes
         if len(boxes) != len(collage.grid.boxes):
             return collage
