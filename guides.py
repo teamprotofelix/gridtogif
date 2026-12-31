@@ -747,13 +747,20 @@ def _nested_panels(image, boxes, vertical, separator):
     return result
 
 
-def _scene_layout(image, *, refine=True):
+def _reject_scene(trace, reason, image=None, boxes=None):
+    if trace is not None:
+        rejected = Collage(image.size, tuple(boxes)) if boxes else None
+        trace.append(('scene', Assessment(Confidence.HOLD, reason, rejected)))
+    return None
+
+
+def _scene_layout(image, *, refine=True, trace=None):
     """Try edge-to-edge photo sheets and T junctions on opaque inputs."""
     w, h = image.size
     if min(w, h) < 56 or w*h > 40_000_000 or max(w, h) > 65535:
-        return None
+        return _reject_scene(trace, '사진 경계 분석 크기 범위를 벗어났습니다.')
     if image.getchannel('A').getextrema()[0] != 255:
-        return None
+        return _reject_scene(trace, '투명 영역이 있습니다.')
 
     def spans(box, vertical):
         lo, hi = (box[0], box[2]) if vertical else (box[1], box[3])
@@ -762,8 +769,10 @@ def _scene_layout(image, *, refine=True):
 
     full = (0, 0, w, h)
     xs, ys = spans(full, True), spans(full, False)
-    if max(len(xs), len(ys)) > 12 or len(xs) == len(ys) == 1:
-        return None
+    if max(len(xs), len(ys)) > 12:
+        return _reject_scene(trace, '한 방향에서 영역이 12개를 넘습니다.')
+    if len(xs) == len(ys) == 1:
+        return _reject_scene(trace, '전체를 가르는 경계가 없습니다.')
     xs, ys = _frame_spans(image, xs, ys)
     boxes = []
     if len(xs) > 1 and len(ys) > 1:
@@ -775,7 +784,7 @@ def _scene_layout(image, *, refine=True):
             columns.append([(x, y, r, b) for y, b in spans(bounds, False)])
         repaired = _middle_split(image, columns) if refine else None
         if repaired:
-            return _validated_scene(image, repaired, xs, ys)
+            return _validated_scene(image, repaired, xs, ys, trace)
         boxes = [box for column in columns for box in column]
     else:
         for y, b in ys:
@@ -785,21 +794,21 @@ def _scene_layout(image, *, refine=True):
         vertical = len(xs) > 1
         axis = xs if vertical else ys
         boxes = _nested_panels(image, boxes, vertical, (axis[0][1], axis[1][0]))
-    return _validated_scene(image, boxes, xs, ys)
+    return _validated_scene(image, boxes, xs, ys, trace)
 
 
-def _validated_scene(image, boxes, xs, ys):
+def _validated_scene(image, boxes, xs, ys, trace=None):
     # Require evidence in both directions. A horizon or a lone stripe
     # through a photograph never suffices.
     if not 3 <= len(boxes) <= 144 or len(boxes) == max(len(xs), len(ys)):
-        return None
+        return _reject_scene(trace, '두 방향에서 3~144개 영역을 확인하지 못했습니다.', image, boxes)
     for box in boxes:
         x, y, r, b = box
         if min(r-x, b-y) < 24:
-            return None
+            return _reject_scene(trace, '24px 미만인 영역이 있습니다.', image, boxes)
         sample = image.resize((32, 32), Image.Resampling.NEAREST, box=box)
         if max(ImageStat.Stat(sample).stddev[:3]) < 15:
-            return None
+            return _reject_scene(trace, '영역의 색상 변화가 부족합니다.', image, boxes)
     if MeasuredGrid.near_equal(xs) and MeasuredGrid.near_equal(ys) and min(len(xs), len(ys)) > 1:
         grid = MeasuredGrid(image.size, xs, ys)
     else:
@@ -807,16 +816,22 @@ def _validated_scene(image, boxes, xs, ys):
     return Assessment(Confidence.HIGH, '두 방향의 선명한 사진 경계를 찾았습니다.', grid)
 
 
-def _unified_candidate(image):
+def _unified_candidate(image, trace=None):
     """Prefer validated dividers. Never upgrade a tentative regular grid."""
     grid = assess_grid(image)
+    if trace is not None:
+        trace.append(('grid', grid))
     if grid.broken_divider or grid.confidence is not Confidence.HOLD:
         return grid
     collage = assess_auto_collage(image)
+    if trace is not None:
+        trace.append(('collage', collage))
     if collage.confidence is Confidence.HIGH:
         return collage
     rgba = image if image.mode == 'RGBA' else image.convert('RGBA')
-    scene = _scene_layout(rgba)
+    scene = _scene_layout(rgba, trace=trace)
+    if trace is not None and scene is not None:
+        trace.append(('scene', scene))
     if collage.confidence is Confidence.REVIEW:
         # Soft white gutters can yield a low-contrast mask. Only accept
         # when independent edge measurements confirm every rectangle.
@@ -985,10 +1000,15 @@ def _continuous_scene(image, grid):
             ((textured >= 3 and related >= 2) or muted == total))
 
 
-def assess_unified(image):
-    result = _unified_candidate(image)
+def assess_unified(image, *, trace=None):
+    """Append attempted stages only when a local evaluator requests them."""
+    result = _unified_candidate(image, trace)
+    if trace is not None:
+        trace.append(('candidate', result))
     if result.confidence is Confidence.HIGH and (
             _continuous_cross(image, result.grid) or _continuous_scene(image, result.grid)):
-        return Assessment(Confidence.REVIEW,
-                          '창틀처럼 선 양쪽의 장면이 이어집니다. 이 파일만 조정에서 영역을 확인하세요.', result.grid)
+        result = Assessment(Confidence.REVIEW,
+                            '창틀처럼 선 양쪽의 장면이 이어집니다. 이 파일만 조정에서 영역을 확인하세요.', result.grid)
+    if trace is not None:
+        trace.append(('final', result))
     return result
