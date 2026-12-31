@@ -1,0 +1,99 @@
+"""Build independent procedural fixtures for the automatic split benchmark."""
+import argparse
+import json
+from pathlib import Path
+from random import Random
+
+from PIL import Image, ImageDraw
+
+GROUPS = ('square', 'portrait', 'landscape', 'flush', 'tee', 'nested',
+          'single', 'window', 'shelves', 'tiles')
+
+
+def scene(size, rng):
+    """Each panel has its own sky, sun, horizon and mountain contours."""
+    w, h = size
+    color = lambda: tuple(rng.randrange(25, 225) for _ in range(3))
+    sky = color()
+    image = Image.new('RGB', size)
+    draw = ImageDraw.Draw(image)
+    for y in range(h):
+        draw.line((0, y, w, y), tuple(min(255, c + y * 75 // h) for c in sky))
+    x, y = rng.randrange(w), rng.randrange(h // 2)
+    radius = rng.randint(5, max(6, min(size) // 5))
+    draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill='#fff1b3')
+    for level in (3, 5, 7):
+        ridge = [(i*w//10, (level+rng.random()*2)*h/10) for i in range(11)]
+        draw.polygon([(0, h), *ridge, (w, h)], fill=color())
+    return image
+
+
+def fixture(group, index):
+    rng = Random(f'grid30/{group}/{index}')
+    w, h = rng.randrange(360, 481), rng.randrange(360, 481)
+    if group == 'square':
+        h = w
+    elif group == 'portrait':
+        h += 220
+    elif group == 'landscape':
+        w += 220
+    color = ('white', '#202020', '#f1c985', '#8eaaca', '#eeeeee')[index % 5]
+    gap = 0 if group == 'flush' else rng.randint(2, 10)
+    if group in ('single', 'window', 'shelves', 'tiles'):
+        image = scene((w, h), rng)
+        draw = ImageDraw.Draw(image)
+        if group == 'tiles':
+            draw.rectangle((0, 0, w, h), fill=color)
+            for x in range(0, w, 80):
+                for y in range(0, h, 80):
+                    shade = rng.randrange(150, 190)
+                    draw.rectangle((x, y, x+76, y+76), fill=(shade, shade, shade))
+        if group in ('window', 'shelves'):
+            for y in range(h//3, h, h//3):
+                draw.line((0, y, w, y), fill=color, width=gap)
+                if group == 'shelves':
+                    for x in range(10, w-36, 38):
+                        draw.rectangle((x, y-rng.randint(25, 75), x+30, y-gap), fill='#8d4736')
+            if group == 'window':
+                draw.line((w//2, 0, w//2, h), fill=color, width=gap)
+        return image, []
+
+    image = Image.new('RGB', (w, h), color)
+    edge = rng.randrange(12) if gap else 0
+    rows = 3 if group == 'portrait' else 2
+    cols = 3 if group == 'landscape' else 2
+    dx = gap
+    dy = rng.randrange(1, 13) if gap else 0
+    xs = [edge + (w-2*edge+dx)*i//cols for i in range(cols+1)]
+    ys = [edge + (h-2*edge+dy)*i//rows for i in range(rows+1)]
+    boxes = [(x, y, right-dx, bottom-dy) for y, bottom in zip(ys, ys[1:])
+             for x, right in zip(xs, xs[1:])]
+    if group in ('tee', 'nested'):
+        boxes = [(edge, edge, w-edge, ys[1]-dy), *boxes[2:]]
+        if group == 'nested':
+            x, y, right, bottom = boxes.pop()
+            mid = (y+bottom)//2
+            boxes.extend([(x, y, right, mid), (x, mid+dx, right, bottom)])
+    for a, b, c, d in boxes:
+        image.paste(scene((c-a, d-b), rng), (a, b))
+    return image, boxes
+
+
+def generate(folder):
+    folder.mkdir(parents=True, exist_ok=False)
+    cases = []
+    for group in GROUPS:
+        for index in range(10):
+            image, boxes = fixture(group, index)
+            source = f'{group}-{index}'
+            name = source + ('.png' if index % 2 == 0 else '.jpg')
+            image.save(folder / name, quality=85)
+            cases.append(dict(source=source, file=name, boxes=boxes,
+                              split='dev' if index < 6 else 'validation'))
+    (folder / 'cases.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('folder', type=Path)
+    generate(parser.parse_args().folder)

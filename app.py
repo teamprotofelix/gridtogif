@@ -14,7 +14,7 @@ from collage_editor import CollageEditor
 from sequence_panel import SequencePanel
 from thumbnail_panel import ThumbnailPanel
 from guides import Assessment, Confidence, assess_collage, assess_grid, assess_unified, boundary_points, suggest, viewport
-from preview import PreviewWorker, Request
+from preview import PreviewWorker, Request, source_identity
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
                    recovery_jobs, review_note, run_jobs, snapshot, targets)
 from worklist import GridOverride, WorkList, folder_images
@@ -428,7 +428,9 @@ class App:
         root.configure(bg=BG)
         self.image = self.path = None
         self.worker = PreviewWorker()
-        self.visual_key = None
+        self.visual_key = self.preview_identity = self.preview_digest = None
+        self.preview_hint = self.preview_warning = ''
+        self.source_checks = 0
         self.work = WorkList()
         self.current = None
         self.layout = None
@@ -455,6 +457,8 @@ class App:
         self.last_pending = {}
         self.previous_checks = None
         self.build()
+        self.split_mode.trace_add('write', self.schedule_refresh)
+        self.detection.trace_add('write', self.schedule_refresh)
         for v in [*self.vars.values(), self.reverse, self.pingpong, self.trim]:
             v.trace_add('write', self.schedule_refresh)
         for key in ('output', 'photo_format'):
@@ -1061,7 +1065,7 @@ class App:
             self.show_detail(item)
 
     def show_detail(self, item):
-        preview = f'수동 미리보기 · {item.preview_error}' if item and item.preview_error else ''
+        preview = f'미리보기 · {item.preview_error}' if item and item.preview_error else ''
         lines = [str(item.path), preview, item.error,
                  f'최근 저장 경로 · {item.photo_paths[0] if item.photo_paths else item.result}' if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
         if item and item.override:
@@ -1071,6 +1075,8 @@ class App:
             lines.insert(0, f'[개별] {grid}{details}')
         if item and item.auto_note:
             lines.insert(0, item.auto_note)
+        if item and item.id == self.current and self.preview_warning:
+            lines.insert(0, self.preview_warning)
         self.detail.configure(state='normal')
         self.detail.delete('1.0', 'end')
         self.detail.insert('1.0', '\n'.join(filter(None, lines)))
@@ -1241,8 +1247,9 @@ class App:
         else:
             self.detection_combo.pack_forget()
         item = self.work.items.get(self.current)
+        self.grid_opts.configure(text='수동 분할 설정 · 자동 저장에는 미적용' if automatic else '수동 분할 설정')
         scope = '개별 보정' if item and item.override else '공통 설정'
-        self.output_hint.configure(text='수동 미리보기 · 저장 시 자동 분석' if automatic else
+        self.output_hint.configure(text=(self.preview_hint or '자동 인식 대기') if automatic else
                                    f'수동 미리보기 · {scope} 적용')
         if (not self.busy and self.vars['output'].get() == '개별 사진' and item
                 and item.state == '완료' and item.photo_paths):
@@ -1250,7 +1257,9 @@ class App:
             self.transfer_btn.pack(side='right', before=self.output_hint, padx=5)
         else:
             self.transfer_btn.pack_forget()
-        ready = self.current and (self.image is not None or self.work.items[self.current].preview_error)
+        # Pending reviews load their own fresh source even during a preview refresh.
+        ready = item and (self.image is not None or item.preview_error
+                          or (item.job and item.state in ('확인 필요', '보류')))
         self.adjust_btn.configure(state='normal' if ready and not self.busy else 'disabled',
                                   text='100% · 이 파일만 조정' if self.image is not None else '이 파일만 조정')
         self.preset_btn.configure(state='disabled' if self.busy else 'normal')
@@ -1318,6 +1327,8 @@ class App:
         self.refresh()
 
     def reset_preview(self):
+        self.preview_identity = self.preview_digest = None
+        self.preview_hint = self.preview_warning = ''
         self.image = self.layout = self.visual_key = None
         self.source_photo = self.animation_photo = None
         self.preview_frames = []
@@ -1378,8 +1389,14 @@ class App:
             self.refresh_job = None
         self.cancel_timer()
         self.gutter_spin.configure(state='normal' if self.trim.get() else 'disabled')
+        automatic = self.split_mode.get() == '자동 인식'
         try:
-            settings = self.settings()
+            try:
+                settings = self.settings()
+            except ValueError:
+                if not automatic:
+                    raise
+                settings = self.settings(automatic=True)
         except ValueError as exc:
             self.worker.invalidate()
             self.preview_failed(str(exc))
@@ -1390,19 +1407,36 @@ class App:
         settings = self.work.items[self.current].effective(settings)
         source, frame = self.source_canvas, self.animation_canvas
         request = Request(self.path, settings, (source.winfo_width(), source.winfo_height()),
-                          (frame.winfo_width(), frame.winfo_height()))
+                          (frame.winfo_width(), frame.winfo_height()), automatic,
+                          DETECTION_MODES[self.detection.get()] if automatic else None)
         self.preview_duration = settings.duration
-        if request.visual_key() == self.visual_key:
+        if (request.visual_key() == self.visual_key and self.same_source()
+                and self.request.visual_key() == self.visual_key):
             self.update_playback()
             return
         self.request = request
+        self.preview_hint = '자동 분석 중…' if automatic else ''
+        if self.visual_key and (self.visual_key.automatic != automatic
+                                or self.visual_key.collage != request.collage):
+            self.preview_frames = []
+            self.source_canvas.delete('all')
+            self.animation_canvas.delete('all')
+            self.frame_label.configure(text='—')
+            self.field_error.grid_remove()
+        self.update_controls()
         self.status.configure(text='미리보기 준비 중…')
         self.worker.submit(request)
+
+    def same_source(self):
+        try:
+            return self.preview_identity == source_identity(self.path)
+        except OSError:
+            return False
 
     def preview_failed(self, message):
         self.cancel_timer()
         self.reset_preview()
-        self.field_error.configure(text=f"수동 미리보기 · {message}", wraplength=max(200, self.root.winfo_width()-48))
+        self.field_error.configure(text=f"{self.split_mode.get()} · {message}", wraplength=max(200, self.root.winfo_width()-48))
         self.field_error.grid()
         if self.current:
             item = self.work.items[self.current]
@@ -1416,6 +1450,16 @@ class App:
             self.preview_failed(error)
             return
         self.field_error.grid_remove()
+        self.preview_identity = result.identity
+        if not self.same_source():
+            self.reset_preview()
+            self.schedule_refresh()
+            return
+        self.preview_digest = result.digest
+        self.preview_hint, self.preview_warning = result.hint, result.warning
+        if result.warning:
+            self.field_error.configure(text=result.warning, wraplength=max(200, self.root.winfo_width()-48))
+            self.field_error.grid()
         self.visual_key = self.request.visual_key()
         self.image, self.layout, self.order = result.original, result.layout, result.order
         self.output_size = result.size
@@ -1445,6 +1489,8 @@ class App:
                     f' · {len(self.order)*duration/1000:.2f}초/회 · {1000/duration:.1f} FPS')
         if any(layout.remainder):
             text += f' · 잔여 {layout.remainder[0]}/{layout.remainder[1]}px 제외'
+        if self.preview_warning:
+            text = f'{self.preview_hint} · {text}'
         self.status.configure(text=text)
         self.play_btn.configure(state='normal', text='일시정지' if self.playing else '재생')
         self.cancel_timer()
@@ -1503,6 +1549,12 @@ class App:
         else:
             self.save_selected()
 
+    def protect_preview(self, job):
+        if (job.automatic and job.id == self.current and self.preview_digest
+                and self.visual_key and job.collage == self.visual_key.collage):
+            return replace(job, review_digest=self.preview_digest)
+        return job
+
     def save_checked(self):
         items = self.work.checked
         if self.busy or not items:
@@ -1516,7 +1568,8 @@ class App:
         folder = self.choose_folder(items)
         if folder:
             mode = DETECTION_MODES[self.detection.get()] if automatic else False
-            self.start_batch(snapshot(items, settings, folder, automatic=automatic, collage=mode))
+            jobs = snapshot(items, settings, folder, automatic=automatic, collage=mode)
+            self.start_batch(tuple(self.protect_preview(job) for job in jobs))
 
     def auto_save(self):
         if self.busy or not self.current:
@@ -1532,6 +1585,7 @@ class App:
                 return
             job = Job(item.id, item.path, settings, folder,
                       automatic=True, collage=DETECTION_MODES[self.detection.get()])
+            job = self.protect_preview(job)
         except ValueError as exc:
             messagebox.showerror('저장 설정 오류', str(exc))
             return
@@ -1555,6 +1609,13 @@ class App:
         except RuntimeError as exc:
             self.auto_event(Update(job, '실패', error=str(exc)))
 
+    def refresh_changed_preview(self, update):
+        if (update.job.automatic and update.job.id == self.current
+                and update.state == '확인 필요' and update.job.review_digest is not None):
+            self.worker.invalidate(clear=True)
+            self.reset_preview()
+            self.schedule_refresh()
+
     def auto_event(self, update):
         job = update.job
         if update.frame:
@@ -1563,11 +1624,12 @@ class App:
             self.bar.configure(maximum=update.total, value=update.frame)
             return
         self.busy = False
+        self.refresh_changed_preview(update)
         item = self.work.items[job.id]
         self.frame_status.configure(text='')
         item.photo_paths = ()
         if update.result:
-            # Keep the manual preview and any per-file edits independent.
+            # Keep per-file edits independent.
             apply_update(item, update)
             self.folder = job.folder if job.settings.output == 'gif' else update.result
             self.bar.configure(maximum=1, value=1)
@@ -1792,6 +1854,7 @@ class App:
         if update.frame:
             self.frame_status.configure(text=f'진행 {update.frame}/{update.total}')
             return
+        self.refresh_changed_preview(update)
         item = self.work.items[job.id]
         apply_update(item, update)
         self.render(item)
@@ -1841,6 +1904,12 @@ class App:
     def poll(self):
         self.sequence.poll()
         self.thumbnails.poll()
+        self.source_checks = (self.source_checks + 1) % 20
+        if (not self.source_checks and not self.busy and self.current and self.preview_identity
+                and self.visual_key and self.visual_key.automatic
+                and self.refresh_job is None and not self.same_source()):
+            self.reset_preview()
+            self.schedule_refresh()
         result = self.worker.take()
         if result is not None:
             try:

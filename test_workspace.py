@@ -44,6 +44,31 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(self.app.status['text'])
 
+    def test_automatic_preview_switch_and_changed_source(self):
+        from test_measured import sheet
+        app = self.app
+        image, boxes = sheet((2, 4), (3,), (1, 2, 3, 4))
+        image.save(self.paths[0])
+        app.preset(1, 2)
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        self.assertEqual(app.layout.boxes, boxes)
+        self.assertIn('6프레임', app.status['text'])
+        app.mode_buttons[1].invoke()
+        self.wait_preview()
+        self.assertEqual(len(app.order), 2)
+        app.mode_buttons[0].invoke()
+        self.wait_preview()
+        self.assertEqual(app.layout.boxes, boxes)
+        image.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(self.paths[0])
+        app.single_btn.invoke()
+        self.wait_batch()
+        self.assertEqual(app.work.items[app.current].state, '확인 필요')
+        self.assertFalse(list(self.paths[0].parent.glob('*.gif')))
+        self.wait_preview()
+        self.assertNotEqual(app.layout.boxes, boxes)
+        self.assertEqual(app.vars['cols'].get(), '2')
+
     def test_auto_transfer_and_real_choice_dialog(self):
         from test_measured import sheet
         from tkinter import Toplevel
