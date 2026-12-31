@@ -486,6 +486,9 @@ class App:
         for key in ('output', 'photo_format'):
             self.vars[key].trace_add('write', self.sync_output)
         self.sync_output()
+        for index in range(len(self.tabs)):
+            self.root.bind(f'<Control-Key-{index+1}>',
+                           lambda event, i=index: self.select_tab(i))
         self.root.bind('<Control-n>', lambda e: self.extra_panel.clear(True) if self.extra_panel else self.new_project())
         self.root.bind('<Control-s>', lambda e: self.extra_panel.save() if self.extra_panel else self.single_btn.invoke())
         self.root.bind('<Control-Shift-Delete>', lambda e: self.extra_panel.clear() if self.extra_panel else self.clear())
@@ -547,6 +550,9 @@ class App:
             tab = ttk.Radiobutton(tabs, text=title, style='Toolbutton', value=key,
                                   variable=self.task, command=self.switch_task)
             tab.pack(side='left', fill='x', expand=True, padx=2)
+            index = len(self.tabs)
+            tab.bind('<Left>', lambda event, i=index: self.select_tab(i-1))
+            tab.bind('<Right>', lambda event, i=index: self.select_tab((i+1) % len(self.tabs)))
             self.tabs.append(tab)
         self.sequence = SequencePanel(self.root, self.lock_sequence)
         self.sequence.bind('<Destroy>', lambda e: self.sequence.shutdown())
@@ -643,11 +649,11 @@ class App:
         ttk.Label(line,text='열').pack(side='left'); self.spin(line,'cols',1,12).pack(side='left',padx=5)
         ttk.Label(line,text='최대 12×12',style='Muted.TLabel').pack(side='left',padx=6)
         line = ttk.Frame(grid); line.pack(fill='x',pady=(0,6))
-        ttk.Label(line,text='외곽 (px)').pack(side='left'); self.spin(line,'outer',0,2000).pack(side='left',padx=(5,12))
-        ttk.Label(line,text='격자 간격 (px)').pack(side='left'); self.gutter_spin=self.spin(line,'gutter',0,2000); self.gutter_spin.pack(side='left',padx=5)
+        ttk.Label(line,text='외곽(px)').pack(side='left'); self.spin(line,'outer',0,2000).pack(side='left',padx=(5,12))
+        ttk.Label(line,text='간격(px)').pack(side='left'); self.gutter_spin=self.spin(line,'gutter',0,2000); self.gutter_spin.pack(side='left',padx=5)
         ttk.Checkbutton(grid,text='내부 격자선도 제거',variable=self.trim).pack(anchor='w')
         self.timing = ttk.Frame(anim)
-        ttk.Label(self.timing, text='프레임 시간(ms)').pack(side='left')
+        ttk.Label(self.timing, text='시간(ms)').pack(side='left')
         self.spin(self.timing, 'duration', 20, 10000, 10).pack(side='left', padx=(5,12))
         self.combo(self.timing, 'loop', ['무한 반복','한 번만'], 9).pack(side='left')
         self.photo_row = ttk.Frame(anim)
@@ -666,10 +672,10 @@ class App:
         line.pack(fill='x', pady=(0,6))
         ttk.Label(line,text='사용 장수').pack(side='left')
         self.spin(line,'limit',0,144,width=3).pack(side='left',padx=5)
-        ttk.Label(line, text='0 = 전체', style='Muted.TLabel').pack(side='left')
+        ttk.Label(line, text='0=전체', style='Muted.TLabel').pack(side='left')
         self.scale_row = ttk.Frame(line)
         ttk.Label(self.scale_row,text='최대 변').pack(side='left')
-        self.spin(self.scale_row,'max_side',0,8192,64).pack(side='left',padx=5)
+        self.spin(self.scale_row,'max_side',0,8192,64,width=4).pack(side='left',padx=5)
         self.background_row = ttk.Frame(anim)
         ttk.Label(self.background_row, text='배경').pack(side='left', padx=(0,8))
         self.combo(self.background_row,'background',['흰색','검정색'],7).pack(side='left')
@@ -1150,6 +1156,12 @@ class App:
             return self.thumbnails
         return None
 
+    def select_tab(self, index):
+        if not self.busy:
+            self.tabs[index].invoke()
+            self.tabs[index].focus_set()
+        return 'break'
+
     def switch_task(self):
         self.cancel_timer()
         self.sequence.pause()
@@ -1180,7 +1192,7 @@ class App:
             self.quality_label.pack(side='left')
             self.quality_spin.pack(side='left', padx=6)
         if not photos:
-            self.scale_row.pack(side='left', padx=8)
+            self.scale_row.pack(side='left', padx=4)
             self.bounce.pack(side='left', padx=6)
             self.play_btn.pack(side='left', before=self.next_btn, padx=(0,3))
         if not photos or jpg:
