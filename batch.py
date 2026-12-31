@@ -83,6 +83,7 @@ class Update:
     result: Path | None = None
     error: str = ''
     cause: str = ''
+    photo_paths: tuple[Path, ...] = ()
 
 
 def targets(items, mode):
@@ -122,6 +123,7 @@ def recovery_jobs(items, settings=None, folder=None):
 
 
 def apply_update(item, update):
+    item.photo_paths = update.photo_paths
     item.job = update.job
     item.state = update.state
     item.error = update.error
@@ -142,7 +144,7 @@ def review_note(update):
     action = '이 파일만 조정 → 콜라주 인식 또는 영역 편집' if update.job.collage else '이 파일만 조정'
     if not update.job.automatic:
         return f'{update.state} · {update.cause}\n{action}에서 경계를 다시 적용하세요.'
-    return (f'{update.state} · {update.cause}\n미리보기 확인 후 이 파일 수동 저장… '
+    return (f'{update.state} · {update.cause}\n수동 설정 → 이 파일 저장 '
             f'또는 {action}을 선택하세요.')
 
 
@@ -211,17 +213,20 @@ def _export(job, image, layout, order, notify):
     if settings.output == 'gif':
         with staged_output(job.folder) as temp:
             encode(temp)
-            return publish_batch(temp, job.folder, stem)
+            return publish_batch(temp, job.folder, stem), ()
 
     with TemporaryDirectory(dir=job.folder, prefix='.gridgif-') as temp:
         staged = Path(temp)
+        names = []
         for n, index in enumerate(photos, 1):
             path = staged / f'{stem}_{n:03d}.{settings.photo_format.lower()}'
             _save_photo(image, layout.boxes[index], path, settings)
+            names.append(path.name)
             progress(n)
         if settings.output == 'both':
             encode(staged / f'{stem}_animated.gif')
-        return _publish_folder(staged, job.folder, stem)
+        folder = _publish_folder(staged, job.folder, stem)
+        return folder, tuple(folder / name for name in names)
 
 
 def pixel_digest(image):
@@ -273,10 +278,10 @@ def process(job, notify):
                 job = replace(job, settings=settings)
             layout, order = settings.plan(image)
             stage = 'write'
-            target = _export(job, image, layout, order, notify)
+            target, paths = _export(job, image, layout, order, notify)
     except (OSError, ValueError, MemoryError, Image.DecompressionBombError, SyntaxError) as exc:
         return Update(job, '실패', error=explain_failure(stage, exc), cause=str(exc))
-    return Update(job, '완료', result=target)
+    return Update(job, '완료', result=target, photo_paths=paths)
 
 
 def run_jobs(jobs, notify, stop):

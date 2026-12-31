@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
-from gif_grid import output_size, single_destination
+from gif_grid import load_image, output_size, single_destination
 from sequence import Sequence
 from worklist import folder_images
 
@@ -23,12 +23,46 @@ def preview(seq, stop):
     return size, frames
 
 
+def check_photos(paths):
+    for path in paths:
+        try:
+            with load_image(path):
+                pass
+        except Exception as exc:
+            raise ValueError(f'사진을 읽을 수 없습니다.\n{path}\n{exc}') from exc
+
+
+def choose_transfer(parent, count):
+    dialog = tk.Toplevel(parent)
+    dialog.title('사진 목록에 추가')
+    dialog.transient(parent.winfo_toplevel())
+    ttk.Label(dialog, text=f'기존 사진 {count}장을 어떻게 할까요?', padding=16).pack()
+    bar = ttk.Frame(dialog, padding=(12, 0, 12, 12))
+    bar.pack()
+    choice = tk.StringVar(dialog)
+
+    def finish(value):
+        choice.set(value)
+        dialog.destroy()
+
+    for label, value in [('뒤에 추가', 'append'), ('목록 교체', 'replace'), ('취소', '')]:
+        ttk.Button(bar, text=label, command=lambda v=value: finish(v)).pack(side='left', padx=3)
+    dialog.bind('<Escape>', lambda e: finish(''))
+    dialog.wait_visibility()
+    dialog.grab_set()
+    parent.wait_window(dialog)
+    return choice.get()
+
+
 class SequencePanel(ttk.Frame):
     def __init__(self, parent, lock):
         super().__init__(parent, padding=16)
         self.lock = lock
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.future = self.export = self.timer = self.pending = None
+        self.incoming = None
+        self.fixed_size = self.preview_size = None
+        self.pinned = tk.BooleanVar(self, False)
         self.paths = []
         self.frames = []
         self.index = self.display = 0
@@ -86,10 +120,15 @@ class SequencePanel(ttk.Frame):
             else:
                 field = ttk.Combobox(settings, values=values, state='readonly', textvariable=var, width=10)
             field.grid(row=row, column=col*2+1, padx=(6, 12))
+            if var is self.limit:
+                self.limit_input = field
             self.inputs.append(field)
             var.trace_add('write', self.refresh)
-        ttk.Label(settings, text='최대 변 0은 첫 사진 크기 유지', style='Muted.TLabel').grid(
-            row=2, column=0, columnspan=4, sticky='w')
+        self.pin = ttk.Checkbutton(settings, text='현재 크기 고정', variable=self.pinned,
+                                   command=self.toggle_size)
+        self.pin.grid(row=2, column=0, columnspan=2, sticky='w')
+        self.size_note = ttk.Label(settings, style='Muted.TLabel')
+        self.size_note.grid(row=2, column=2, columnspan=2, sticky='w')
         bar = ttk.Frame(self)
         bar.pack(side='bottom', fill='x', pady=(8, 0))
         self.play = self.button(bar, '재생', self.toggle)
@@ -116,6 +155,41 @@ class SequencePanel(ttk.Frame):
                 self.add(folder_images(path))
             except OSError as exc:
                 messagebox.showerror('폴더 열기 실패', str(exc))
+
+    def transfer(self, paths, on_success):
+        if self.incoming or self.export:
+            return
+        choice = choose_transfer(self, len(self.paths)) if self.paths else 'replace'
+        if not choice:
+            return
+        future = self.pool.submit(check_photos, paths)
+        self.incoming = future, choice, paths, on_success
+        self.lock(True)
+
+    def finish_transfer(self):
+        future, choice, paths, on_success = self.incoming
+        self.incoming = None
+        self.lock(False)
+        try:
+            future.result()
+        except ValueError as exc:
+            messagebox.showerror('사진 전달 실패', str(exc))
+            return
+        self.paths = (self.paths if choice == 'append' else []) + list(paths)
+        self.index = 0
+        self.rebuild()
+        on_success()
+
+    def toggle_size(self):
+        self.fixed_size = self.preview_size if self.pinned.get() else None
+        self.refresh()
+
+    def sync_size(self):
+        self.pin.state(['disabled' if self.export or not (self.preview_size or self.fixed_size)
+                        else '!disabled'])
+        self.limit_input.state(['disabled' if self.export or self.fixed_size else '!disabled'])
+        self.size_note.configure(text='%d×%dpx 고정' % self.fixed_size if self.fixed_size
+                                 else '최대 변 0 = 첫 사진 크기')
 
     def add(self, files):
         if not files or self.export:
@@ -163,6 +237,8 @@ class SequencePanel(ttk.Frame):
             return
         self.paths.clear()
         if reset:
+            self.pinned.set(False)
+            self.fixed_size = None
             self.duration.set('200')
             self.limit.set('1080')
             self.repeat.set('무한 반복')
@@ -175,9 +251,11 @@ class SequencePanel(ttk.Frame):
         except ValueError:
             raise ValueError('시간과 최대 변에 정수를 입력하세요.') from None
         return Sequence(tuple(self.paths), duration, limit, 'white' if self.bg.get() == '흰색'
-                        else 'black', self.repeat.get() == '무한 반복')
+                        else 'black', self.repeat.get() == '무한 반복', self.fixed_size)
 
     def refresh(self, *_):
+        self.preview_size = None
+        self.sync_size()
         self.pause()
         if self.pending:
             self.after_cancel(self.pending)
@@ -207,17 +285,21 @@ class SequencePanel(ttk.Frame):
             self.status.configure(text=str(exc))
 
     def poll(self):
+        if self.incoming and self.incoming[0].done():
+            self.finish_transfer()
         if self.future and self.future.done():
             future, self.future = self.future, None
             try:
                 size, self.frames = future.result()
+                self.preview_size = size
+                self.sync_size()
                 self.draw()
                 count = len(self.paths)
                 if count >= 2:
                     self.play.state(['!disabled'])
                     self.save_btn.state(['!disabled'])
                 self.status.configure(text=f'{count}장 · {size[0]}×{size[1]}px · '
-                                      f'{count*self.sequence().duration/1000:g}초/회' if count >= 2
+                                      f'{count*self.sequence().duration/1000:g}초/회 · {self.bg.get()} 배경' if count >= 2
                                       else '사진을 한 장 더 추가하세요.')
             except Exception as exc:
                 self.status.configure(text=f'미리보기 오류 · {exc}')
@@ -275,6 +357,7 @@ class SequencePanel(ttk.Frame):
         self.lock(busy)
         for widget in self.controls + self.inputs + [self.save_btn]:
             widget.state(['disabled' if busy else '!disabled'])
+        self.sync_size()
 
     def save(self):
         if len(self.paths) < 2 or not self.frames or self.export:
@@ -296,5 +379,9 @@ class SequencePanel(ttk.Frame):
             messagebox.showerror('저장 오류', str(exc))
 
     def shutdown(self):
+        for handle in (self.pending, self.timer):
+            if handle:
+                self.after_cancel(handle)
+        self.pending = self.timer = None
         self.stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)

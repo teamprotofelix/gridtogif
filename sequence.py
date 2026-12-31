@@ -15,6 +15,7 @@ class Sequence:
     max_side: int = 1080
     background: str = 'white'
     infinite: bool = True
+    fixed_size: tuple[int, int] | None = None
 
     def __post_init__(self):
         if not 20 <= self.duration <= 10000 or self.duration % 10:
@@ -23,6 +24,10 @@ class Sequence:
             raise ValueError('최대 변은 0~8192px로 입력하세요.')
 
     def size(self):
+        if self.fixed_size is not None:
+            if min(self.fixed_size) < 1:
+                raise ValueError('고정 크기는 양수여야 합니다.')
+            return validate_canvas(self.fixed_size, len(self.paths), 0)
         with load_image(self.paths[0]) as first:
             return validate_canvas(first.size, len(self.paths), self.max_side)
 
