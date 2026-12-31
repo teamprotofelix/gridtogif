@@ -133,7 +133,8 @@ def apply_update(item, update):
             settings = update.job.settings
             label = (f'콜라주 {len(settings.measured.boxes)}개 영역' if isinstance(settings.measured, Collage)
                      else f'{settings.rows}행 × {settings.cols}열')
-            item.auto_note = f'자동 저장 완료 · {label} · {update.result.name}'
+            output = f'사진 {len(update.photo_paths)}장' if update.photo_paths else update.result.name
+            item.auto_note = f'자동 저장 완료 · {label} · {output}'
         else:
             item.preview_error = ''
     elif update.state in ('확인 필요', '보류'):
@@ -185,6 +186,34 @@ def _publish_folder(staged, parent, stem):
     return folder
 
 
+def _publish_photos(staged, parent, stem, names):
+    """Claim a common prefix for the whole set without replacing existing files."""
+    number = 1
+    while True:
+        prefix = stem if number == 1 else f'{stem}_{number}'
+        targets = tuple(parent / (prefix + name[len(stem):]) for name in names)
+        number += 1
+        if any(path.exists() for path in targets):
+            continue
+        published = []
+        try:
+            for name, target in zip(names, targets):
+                source = staged / name
+                publish_new(source, target)
+                published.append((source, target))
+            return targets
+        except BaseException as exc:
+            # Windows publish moves the source. Restore it before retrying
+            # a collision with another writer. POSIX keeps a staging link.
+            for source, target in published:
+                if source.exists():
+                    target.unlink(missing_ok=True)
+                else:
+                    target.rename(source)
+            if not isinstance(exc, FileExistsError):
+                raise
+
+
 def _save_photo(image, box, target, settings):
     with image.crop(box) as tile:
         # The source EXIF and embedded thumbnail belong to the entire sheet.
@@ -223,8 +252,9 @@ def _export(job, image, layout, order, notify):
             _save_photo(image, layout.boxes[index], path, settings)
             names.append(path.name)
             progress(n)
-        if settings.output == 'both':
-            encode(staged / f'{stem}_animated.gif')
+        if settings.output == 'photos':
+            return job.folder, _publish_photos(staged, job.folder, stem, names)
+        encode(staged / f'{stem}_animated.gif')
         folder = _publish_folder(staged, job.folder, stem)
         return folder, tuple(folder / name for name in names)
 

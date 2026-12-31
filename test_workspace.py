@@ -1,4 +1,5 @@
 """Tk integration tests run on Windows CI or a local display."""
+import gc
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,8 @@ from PIL import Image
 @unittest.skipUnless(sys.platform == 'win32' or os.environ.get('DISPLAY'), 'Tk display required')
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
+        # Finalize old Tk variables on the UI thread before starting workers.
+        gc.collect()
         from app import App, tk
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -49,7 +52,8 @@ class WorkspaceTests(unittest.TestCase):
         app.tabs[1].invoke()
         app.add_files(self.paths[:1])
         self.wait_preview()
-        app.single_btn.invoke()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.single_btn.invoke()
         self.wait_batch()
         item = app.work.items[app.current]
         self.assertEqual(len(item.photo_paths), 4)
@@ -122,8 +126,9 @@ class WorkspaceTests(unittest.TestCase):
             app.save_btn.invoke()
             self.wait_batch()
         first, second = app.work.items.values()
-        self.assertNotEqual(first.result, second.result)
         self.assertTrue(app.transfer_btn.winfo_ismapped())
+        self.assertEqual(first.result, second.result)
+        self.assertTrue(set(first.photo_paths).isdisjoint(second.photo_paths))
         extra = first.result / 'extra.jpg'
         Image.new('RGB', (4, 4)).save(extra)
         expected = [first.result / f'{first.path.stem}_{i:03d}.jpg' for i in range(1, 5)]
@@ -250,6 +255,55 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(seq.paths), 2)
         self.assertFalse(seq.winfo_ismapped())
 
+    def test_manual_followup_only_pending_and_restore(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        files = [self.folder / f'{i}.png' for i in range(6)]
+        for path, length in zip(files, (0, 4, 10, 0, 0, 0)):
+            broken_sheet(length).save(path)
+        files[4].write_bytes(b'broken')
+        app.add_files(files)
+        self.wait_preview()
+        items = list(app.work.items.values())
+        app.toggle_check(key=items[-1].id)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save_btn.invoke()
+            self.wait_batch()
+        self.assertEqual([i.state for i in items], ['완료', '확인 필요', '보류', '완료', '실패', '대기'])
+        saved = {i.result: (i.result.read_bytes(), i.result.stat().st_mtime_ns)
+                 for i in items if i.result}
+        app.pending_btn.invoke()
+        self.assertEqual(app.work.checked, items[1:3])
+        self.assertEqual(app.split_mode.get(), '자동 인식')
+        app.check_all(False)
+        app.restore_btn.invoke()
+        self.assertEqual(app.work.checked, items[:-1])
+        app.preset(2, 2)
+        app.correct_btn.invoke()
+        self.wait_preview()
+        self.assertEqual(app.current, items[1].id)
+        self.assertEqual(app.split_mode.get(), '수동 설정')
+        self.assertIn('공통 설정', app.output_hint['text'])
+        self.assertEqual(app.work.checked, items[1:3])
+        with patch('app.filedialog.askdirectory', return_value=''):
+            app.save_btn.invoke()
+        self.assertFalse(app.busy)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save_btn.invoke()
+            self.wait_batch()
+        self.assertEqual((app.total, app.success), (2, 2))
+        self.assertEqual(len(list(self.folder.glob('*.gif'))), 4)
+        for path, data in saved.items():
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), data)
+        self.assertFalse(app.pending_btn.winfo_manager())
+        app.remove()
+        app.add_files(self.paths[:1])
+        added = list(app.work.items.values())[-1]
+        app.toggle_check(key=added.id)
+        app.restore_btn.invoke()
+        self.assertEqual(app.work.checked, [items[0], *items[2:5]])
+        self.assertFalse(added.checked)
+
     def test_default_mixed_auto_batch(self):
         from test_collage import collage
         from test_unified import scenes
@@ -306,7 +360,7 @@ class WorkspaceTests(unittest.TestCase):
             app.mode_buttons[1].invoke()
             app.single_btn.invoke()
             self.wait_batch()
-        self.assertEqual(len(list(first.result.glob('*.png'))), 9)
+        self.assertEqual(len(first.photo_paths), 9)
         self.assertEqual(second.state, '대기')
         self.assertFalse(first.checked)
 
@@ -1158,7 +1212,8 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         first, second = app.work.items.values()
         app.vars['output'].set('개별 사진')
-        app.single_btn.invoke()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.single_btn.invoke()
         self.wait_batch()
         self.assertEqual(first.result, app.folder)
         self.assertFalse(list(first.result.glob('*.gif')))
@@ -1170,7 +1225,7 @@ class WorkspaceTests(unittest.TestCase):
             app.save_btn.invoke()
             app.vars['output'].set('GIF')
             self.wait_batch()
-        self.assertEqual(len(list(first.result.glob('*.png'))), 6)
+        self.assertEqual(len(first.photo_paths), 6)
         self.assertFalse(list(first.result.glob('*.gif')))
         self.assertEqual(second.state, '보류')
         self.assertIsNone(second.result)
@@ -1290,10 +1345,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(app.detection.get(), '자동 판단')
         app.detection.set('콜라주')
         app.vars['output'].set('개별 사진')
-        app.single_btn.invoke()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.single_btn.invoke()
         self.assertTrue(app.detection_combo.instate(['disabled']))
         self.wait_batch()
-        self.assertEqual(len(list(first.result.glob('*.png'))), len(BOXES))
+        self.assertEqual(len(first.photo_paths), len(BOXES))
         self.assertIn('콜라주 4개 영역', first.auto_note)
         self.assertEqual(first.override, GridOverride(1, 2))
         app.vars['output'].set('GIF')
@@ -1483,7 +1539,7 @@ class WorkspaceTests(unittest.TestCase):
             app.reviewed_btn.invoke()
             self.wait_batch()
         self.assertEqual(first.state, '완료')
-        self.assertEqual(len(list(first.result.glob('*.png'))), 12)
+        self.assertEqual(len(first.photo_paths), 12)
         self.assertFalse(list(first.result.glob('*.gif')))
         self.assertEqual(untouched.state, '대기')
         self.assertIsNone(untouched.job)
@@ -1556,7 +1612,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
             app.reviewed_btn.invoke()
             self.wait_batch()
-        self.assertEqual(len(list(first.result.glob('*.png'))), 12)
+        self.assertEqual(len(first.photo_paths), 12)
         self.assertIsNone(second.result)
 
     def test_review_import_skips_unchecked_and_existing_edits(self):

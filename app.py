@@ -448,6 +448,8 @@ class App:
         self.trim = tk.BooleanVar(value=True)
         self.configure_style()
         self.fields = {}
+        self.last_pending = {}
+        self.previous_checks = None
         self.build()
         for v in [*self.vars.values(), self.reverse, self.pingpong, self.trim]:
             v.trace_add('write', self.schedule_refresh)
@@ -589,6 +591,12 @@ class App:
         self.frame_status = ttk.Label(self.progress, style='Muted.TLabel')
         self.frame_status.pack(side='right', padx=8)
 
+        self.followup = ttk.Frame(outer)
+        self.pending_btn = ttk.Button(self.followup, text='확인 필요·보류만 체크',
+                                      command=self.check_pending)
+        self.correct_btn = ttk.Button(self.followup, text='수동으로 보정',
+                                      command=lambda: self.check_pending(manual=True))
+        self.restore_btn = ttk.Button(self.followup, text='선택 복원', command=self.restore_checks)
         opts = self.options = ttk.Frame(outer)
         opts.pack(fill='x', pady=(0, 8))
         opts.columnconfigure(0, weight=1, uniform='settings')
@@ -1047,8 +1055,9 @@ class App:
             self.show_detail(item)
 
     def show_detail(self, item):
-        lines = [str(item.path), item.preview_error, item.error,
-                 f'최근 저장 경로 · {item.result}' if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
+        preview = f'수동 미리보기 · {item.preview_error}' if item and item.preview_error else ''
+        lines = [str(item.path), preview, item.error,
+                 f'최근 저장 경로 · {item.photo_paths[0] if item.photo_paths else item.result}' if item.result else ''] if item else ['이미지나 폴더를 추가하세요.']
         if item and item.override:
             grid = f'{item.override.rows}×{item.override.cols} · ' if item.override.rows else ''
             details = (item.override.measured.description() if item.override.measured else
@@ -1141,7 +1150,64 @@ class App:
             self.playing = True
         self.update_controls()
 
+    def pending_batch_items(self):
+        return [item for item in self.work.items.values()
+                if item.id in self.last_pending and item.job is self.last_pending[item.id]
+                and item.state in ('확인 필요', '보류')]
+
+    def check_pending(self, manual=False):
+        pending = self.pending_batch_items()
+        if self.busy or not pending:
+            return
+        if self.previous_checks is None:
+            self.previous_checks = {i.id: i.checked for i in self.work.items.values()}
+        keys = {i.id for i in pending}
+        for item in self.work.items.values():
+            item.checked = item.id in keys
+            self.render(item)
+        if manual:
+            self.split_mode.set('수동 설정')
+            if not self.options.winfo_manager():
+                self.toggle_settings()
+            if self.mode.get() == '재생':
+                self.mode.set('원본')
+                self.show_mode()
+            key = pending[0].id
+            self.tree.selection_set(key)
+            self.tree.focus(key)
+            self.tree.see(key)
+            self.preview_selected()
+        self.update_controls()
+
+    def restore_checks(self):
+        if self.busy or self.previous_checks is None:
+            return
+        for item in self.work.items.values():
+            if item.id in self.previous_checks:
+                item.checked = self.previous_checks[item.id]
+                self.render(item)
+        self.previous_checks = None
+        self.update_controls()
+
+    def update_followup(self):
+        if not self.work.items:
+            self.last_pending.clear()
+            self.previous_checks = None
+        pending = self.pending_batch_items()
+        for button, visible in ((self.pending_btn, pending), (self.correct_btn, pending),
+                                (self.restore_btn, self.previous_checks)):
+            if visible:
+                button.pack(side='left', padx=(0, 5))
+            else:
+                button.pack_forget()
+        if self.busy or not (pending or self.previous_checks):
+            self.followup.pack_forget()
+        elif not self.followup.winfo_manager():
+            anchor = self.options if self.options.winfo_manager() else self.workspace
+            self.followup.pack(side='bottom', fill='x', before=anchor)
+
     def update_controls(self):
+        self.update_followup()
         for tab in self.tabs:
             tab.state(["disabled" if self.busy else "!disabled"])
         pending = len(self.work.pending_reviews)
@@ -1160,9 +1226,10 @@ class App:
             self.detection_combo.pack(side='right', before=self.output_hint)
         else:
             self.detection_combo.pack_forget()
-        self.output_hint.configure(text='저장할 때 원본을 다시 분석합니다.' if automatic else
-                                   '보류 포함 · 개별 보정 우선' if pending else '현재 설정과 개별 보정을 사용합니다.')
         item = self.work.items.get(self.current)
+        scope = '개별 보정' if item and item.override else '공통 설정'
+        self.output_hint.configure(text='수동 미리보기 · 저장 시 자동 분석' if automatic else
+                                   f'수동 미리보기 · {scope} 적용')
         if (not self.busy and self.vars['output'].get() == '개별 사진' and item
                 and item.state == '완료' and item.photo_paths):
             self.transfer_btn.configure(text=f'이 사진 {len(item.photo_paths)}장으로 GIF 만들기')
@@ -1321,7 +1388,7 @@ class App:
     def preview_failed(self, message):
         self.cancel_timer()
         self.reset_preview()
-        self.field_error.configure(text=message, wraplength=max(200, self.root.winfo_width()-48))
+        self.field_error.configure(text=f"수동 미리보기 · {message}", wraplength=max(200, self.root.winfo_width()-48))
         self.field_error.grid()
         if self.current:
             item = self.work.items[self.current]
@@ -1445,7 +1512,11 @@ class App:
             return
         item = self.work.items[selection[0]]
         try:
-            job = Job(item.id, item.path, self.settings(automatic=True), item.path.parent,
+            settings = self.settings(automatic=True)
+            folder = self.choose_folder([item]) if settings.output == 'photos' else item.path.parent
+            if not folder:
+                return
+            job = Job(item.id, item.path, settings, folder,
                       automatic=True, collage=DETECTION_MODES[self.detection.get()])
         except ValueError as exc:
             messagebox.showerror('저장 설정 오류', str(exc))
@@ -1656,6 +1727,9 @@ class App:
         if self.busy or not jobs:
             return
         self.busy = True
+        if any(job.automatic for job in jobs):
+            self.last_pending.clear()
+            self.previous_checks = None
         self.stop = threading.Event()
         self.batch_ids = frozenset(j.id for j in jobs)
         self.remaining = {j.id: j for j in jobs}
@@ -1713,6 +1787,8 @@ class App:
             return
         if self.total == 1 and update.result and job.settings.output != 'gif':
             self.folder = update.result
+        if job.automatic and update.state in ('확인 필요', '보류'):
+            self.last_pending[job.id] = job
         self.remaining.pop(job.id)
         self.success += update.state == '완료'
         self.failed += update.state == '실패'
