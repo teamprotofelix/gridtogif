@@ -27,6 +27,12 @@ class CollageEditor(simpledialog.Dialog):
         self.anchor = None
         super().__init__(parent, '콜라주 영역 편집')
 
+    def destroy(self):
+        super().destroy()
+        # Child widgets can keep the dialog alive until a worker triggers GC.
+        self.fields.clear()
+        self.photo = None
+
     def body(self, master):
         self.configure(bg='#141a24')
         master.configure(bg='#141a24')

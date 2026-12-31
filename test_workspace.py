@@ -220,6 +220,108 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(app.format_combo.winfo_ismapped())
         self.assertEqual(len(app.work.items), 1)
 
+    def test_photo_list_multiselect_drag_keys_undo_and_export(self):
+        app = self.app
+        app.tabs[2].invoke()
+        seq = app.sequence
+        tree = seq.tree
+        red, blue = self.paths
+        green = self.folder / '가.png'
+        yellow = self.folder / '나.png'
+        Image.new('RGB', (40, 20), 'red').save(red)
+        Image.new('RGB', (20, 40), 'blue').save(blue)
+        Image.new('RGB', (30, 30), 'lime').save(green)
+        Image.new('RGB', (60, 30), 'yellow').save(yellow)
+        original = [red, blue, red, green, yellow]
+        seq.add(original)
+        self.wait_sequence()
+        self.assertIn('A', tree.set('0', 'file'))
+        self.assertIn('B', tree.set('1', 'file'))
+        self.assertEqual(tree.set('3', 'file'), green.name)
+        self.assertTrue(tree.item('0', 'image'))
+        seq.pin.invoke()
+        self.wait_sequence()
+        tree.focus_force()
+        self.root.update()
+
+        def mouse(event, row, quarter=1):
+            x, y, w, h = tree.bbox(str(row))
+            tree.event_generate(event, x=x+20, y=y+h*quarter//4)
+            self.root.update()
+
+        mouse('<Control-ButtonPress-1>', 2)
+        mouse('<Control-ButtonRelease-1>', 2)
+        self.assertEqual(seq.selected(), (0, 2))
+        mouse('<ButtonPress-1>', 0)
+        mouse('<B1-Motion>', 3, 3)
+        mouse('<ButtonRelease-1>', 3, 3)
+        self.assertEqual(seq.paths, [blue, green, red, red, yellow])
+        self.assertEqual(seq.selected(), (2, 3))
+        tree.event_generate('<Control-Up>')
+        self.root.update()
+        self.assertEqual(seq.paths, [blue, red, red, green, yellow])
+        tree.event_generate('<Control-Down>')
+        self.root.update()
+        self.assertEqual(seq.selected(), (2, 3))
+        seq.remove()
+        self.assertEqual(seq.paths, [blue, green, yellow])
+        tree.event_generate('<Control-z>')
+        self.root.update()
+        self.assertEqual(seq.selected(), (2, 3))
+        seq.sort_names()
+        self.assertEqual(seq.paths, [green, blue, red, red, yellow])
+        seq.undo()
+        seq.reverse()
+        seq.undo()
+        self.wait_sequence()
+        self.assertEqual(seq.paths, [blue, green, red, red, yellow])
+        self.assertEqual(seq.preview_size, (40, 20))
+        seq.toggle()
+        tree.selection_set('0')
+        self.root.update()
+        self.assertIsNotNone(seq.timer)
+        self.assertNotEqual(seq.display, seq.index)
+        self.assertIn('▶', tree.set(str(seq.display), 'n'))
+        seq.pause()
+        dest = self.folder / 'edited.gif'
+        with patch('app.filedialog.asksaveasfilename', return_value=str(dest)), \
+                patch('app.messagebox.showinfo'):
+            seq.save_btn.invoke()
+            self.wait_batch()
+        with Image.open(dest) as gif:
+            self.assertEqual((gif.size, gif.n_frames), ((40, 20), 4))
+            for i, (rgb, delay) in enumerate([((0, 0, 255), 200), ((0, 255, 0), 200),
+                                              ((255, 0, 0), 400), ((255, 255, 0), 200)]):
+                gif.seek(i)
+                self.assertEqual(gif.convert('RGB').getpixel((20, 10)), rgb)
+                self.assertEqual(gif.info['duration'], delay)
+
+    def test_photo_list_boundaries_history_and_reset(self):
+        seq = self.app.sequence
+        self.app.tabs[2].invoke()
+        seq.add(self.paths * 40)
+        self.wait_sequence()
+        self.assertLess(len(seq.icons), len(seq.paths))
+        seq.tree.yview_moveto(1)
+        self.root.update()
+        self.assertIn(79, seq.icons)
+        seq.tree.selection_set('0', '2')
+        seq.move(-1)
+        self.assertEqual(seq.selected(), (0, 1))
+        seq.undo()
+        self.assertEqual(seq.selected(), (0, 2))
+        seq.select_all()
+        seq.remove()
+        self.assertFalse(seq.paths)
+        seq.undo()
+        self.assertEqual(seq.paths, self.paths * 40)
+        with patch('app.messagebox.askyesno', return_value=True):
+            seq.clear()
+        seq.undo()
+        self.assertFalse(seq.paths)
+        self.assertFalse(seq.icons)
+        self.assertFalse(seq.history)
+
     def test_sequence_timing_reuses_frames_and_changed_source_blocks_save(self):
         from sequence_panel import load_image
         self.app.tabs[2].invoke()
@@ -1382,6 +1484,7 @@ class WorkspaceTests(unittest.TestCase):
                 observed.append(editor.boxes.copy())
                 editor.fields[2].set('15')
                 editor.ok()
+                observed.append((len(editor.fields), editor.photo))
             finally:
                 if editor.winfo_exists():
                     editor.cancel()
@@ -1402,7 +1505,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.messagebox.askyesno', return_value=True):
             app.adjust_btn.invoke()
         expected = ((15, 1, 30, 29), (2, 2, 14, 28))
-        self.assertEqual(observed, [False, [(2, 2, 14, 28), (15, 1, 29, 29)], expected, expected])
+        self.assertEqual(observed, [False, [(2, 2, 14, 28), (15, 1, 29, 29)], (0, None), expected, expected])
         self.assertEqual(item.override.measured.boxes, expected)
         app.vars['output'].set('개별 사진')
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):

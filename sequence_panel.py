@@ -1,4 +1,5 @@
 """Standalone ordered-photo workspace. Only the Tk thread touches widgets."""
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -9,6 +10,26 @@ from PIL import ImageTk
 from gif_grid import load_image, output_size, single_destination
 from sequence import Sequence, SourceChanged, source_stamp, verify_sources
 from worklist import folder_images
+
+
+def photo_labels(paths):
+    """Disambiguate names with the shortest distinct suffix of each folder."""
+    folders = defaultdict(set)
+    for path in paths:
+        folders[path.name.casefold()].add(path.parent)
+    suffixes = {}
+    for name, parents in folders.items():
+        if len(parents) < 2:
+            continue
+        counts = Counter(p.parts[-i:] for p in parents for i in range(1, len(p.parts)+1))
+        for parent in parents:
+            for depth in range(1, len(parent.parts)+1):
+                suffix = parent.parts[-depth:]
+                if counts[suffix] == 1:
+                    break
+            suffixes[name, parent] = Path(*suffix) if parent.parts else parent
+    return [f'{p.name}  ·  {suffixes[p.name.casefold(), p.parent]}'
+            if (p.name.casefold(), p.parent) in suffixes else p.name for p in paths]
 
 
 class PreviewCache:
@@ -109,6 +130,10 @@ class SequencePanel(ttk.Frame):
         self.incoming = None
         self.fixed_size = self.preview_size = None
         self.pinned = tk.BooleanVar(self, False)
+        self.history = deque(maxlen=30)
+        self.drag = None
+        self.marker = None
+        self.icons = {}
         self.paths = []
         self.frames = []
         self.index = self.display = 0
@@ -124,7 +149,7 @@ class SequencePanel(ttk.Frame):
                            ('폴더 추가', self.folder), ('선택 제외', self.remove),
                            ('목록 비우기', self.clear), ('다시 확인', self.refresh)]:
             self.button(top, label, cmd)
-        ttk.Label(self, text='목록 위에서부터 한 장씩 재생합니다. 첫 사진의 비율에 맞추고 남는 공간은 배경색으로 채웁니다.',
+        ttk.Label(self, text='Ctrl 또는 Shift로 여러 장 선택  ·  드래그 또는 Ctrl+↑↓로 이동  ·  Ctrl+Z로 실행 취소',
                   style='Muted.TLabel').pack(anchor='w', pady=10)
         footer = ttk.Frame(self)
         footer.pack(side='bottom', fill='x', pady=(12, 0))
@@ -140,16 +165,32 @@ class SequencePanel(ttk.Frame):
         self.button(actions, '↑ 위로', lambda: self.move(-1))
         self.button(actions, '↓ 아래로', lambda: self.move(1))
         self.button(actions, '역순', self.reverse)
-        self.tree = ttk.Treeview(left, show='headings', columns=('n','file'), selectmode='browse', height=4)
-        for col, title, width in [('n', '순서', 52), ('file', '사진', 260)]:
+        self.button(actions, '이름순', self.sort_names)
+        self.undo_btn = self.button(actions, '실행 취소', self.undo)
+        self.undo_btn.state(['disabled'])
+        self.row_height = max(46, round(self.winfo_fpixels('1i') * .45))
+        ttk.Style(self).configure('Photos.Treeview', rowheight=self.row_height, indent=0)
+        self.tree = ttk.Treeview(left, show='tree headings', columns=('n', 'file'),
+                                 style='Photos.Treeview', selectmode='extended', height=3)
+        for col, title, width in [('#0', '사진', self.row_height+8), ('n', '순서', 60),
+                                  ('file', '파일명', 240)]:
             self.tree.heading(col, text=title)
-            self.tree.column(col, width=width)
-        scroll = ttk.Scrollbar(left, command=self.tree.yview)
-        scroll.pack(side='right', fill='y')
-        self.tree.configure(yscrollcommand=scroll.set)
+            self.tree.column(col, width=width, stretch=col == 'file', anchor='w' if col == 'file' else 'center')
+        self.scroll = ttk.Scrollbar(left, command=self.tree.yview)
+        self.scroll.pack(side='right', fill='y')
+        self.tree.configure(yscrollcommand=self.scrolled)
         self.tree.pack(fill='both', expand=True)
+        self.drop_line = tk.Frame(self.tree, bg='#52d9ff', height=3)
         self.tree.bind('<<TreeviewSelect>>', self.select)
         self.tree.bind('<Delete>', lambda e: self.remove() if not e.state & 5 else None)
+        self.tree.bind('<ButtonPress-1>', self.press)
+        self.tree.bind('<B1-Motion>', self.motion)
+        self.tree.bind('<ButtonRelease-1>', self.release)
+        self.tree.bind('<Escape>', self.cancel_drag)
+        self.tree.bind('<Control-Up>', lambda e: self.move(-1) or 'break')
+        self.tree.bind('<Control-Down>', lambda e: self.move(1) or 'break')
+        self.tree.bind('<Control-z>', lambda e: self.undo() or 'break')
+        self.tree.bind('<Control-a>', lambda e: self.select_all() or 'break')
         settings = ttk.LabelFrame(self, text='GIF 설정', padding=8)
         settings.pack(fill='x')
         self.inputs = []
@@ -221,6 +262,7 @@ class SequencePanel(ttk.Frame):
         except ValueError as exc:
             messagebox.showerror('사진 전달 실패', str(exc))
             return
+        self.remember()
         self.paths = (self.paths if choice == 'append' else []) + list(paths)
         self.index = 0
         self.rebuild()
@@ -237,50 +279,171 @@ class SequencePanel(ttk.Frame):
         self.size_note.configure(text='%d×%dpx 고정' % self.fixed_size if self.fixed_size
                                  else '최대 변 0 = 첫 사진 크기')
 
+    def selected(self):
+        return tuple(map(int, self.tree.selection()))
+
+    def remember(self):
+        self.history.append((tuple(self.paths), self.selected(), self.index))
+        self.undo_btn.state(['!disabled'])
+
+    def undo(self):
+        if self.export or not self.history:
+            return
+        paths, selected, self.index = self.history.pop()
+        self.paths = list(paths)
+        self.rebuild(selected)
+
     def add(self, files):
         if not files or self.export:
             return
+        self.remember()
+        chosen = self.selected()
         self.paths.extend(Path(p) for p in files)
-        self.rebuild()
+        self.rebuild(chosen or (0,))
 
-    def rebuild(self):
+    def rebuild(self, selected=None):
+        self.cancel_drag()
+        self.marker = None
         self.tree.delete(*self.tree.get_children())
-        for i, path in enumerate(self.paths):
-            self.tree.insert('', 'end', iid=str(i), values=(i+1, path.name))
+        self.icons.clear()
+        for i, label in enumerate(photo_labels(self.paths)):
+            self.tree.insert('', 'end', iid=str(i), values=(i+1, label))
         self.index = min(self.index, max(0, len(self.paths)-1))
         if self.paths:
-            self.tree.selection_set(str(self.index))
+            self.tree.selection_set([str(i) for i in selected] if selected is not None else [str(self.index)])
+            self.tree.focus(str(self.index))
             self.tree.see(str(self.index))
+        self.undo_btn.state(['!disabled' if self.history else 'disabled'])
+        if self.winfo_ismapped():
+            self.tree.focus_set()
         self.refresh()
 
+    def scrolled(self, start, end):
+        self.scroll.set(start, end)
+        self.show_icons(float(start), float(end))
+
+    def show_icons(self, start=None, end=None):
+        if not self.frames:
+            return
+        if start is None:
+            start, end = self.tree.yview()
+        n = len(self.frames)
+        visible = range(max(0, int(start*n)-1), min(n, int(end*n)+2))
+        for i in list(self.icons):
+            if i not in visible:
+                self.tree.item(str(i), image='')
+                del self.icons[i]
+        side = self.row_height-6
+        for i in visible:
+            if i not in self.icons:
+                tile = self.frames[i].copy()
+                tile.thumbnail((side, side))
+                self.icons[i] = ImageTk.PhotoImage(tile, master=self.tree)
+                self.tree.item(str(i), image=self.icons[i])
+
+    def select_all(self):
+        if self.paths:
+            self.tree.selection_set(self.tree.get_children())
+
     def select(self, event):
-        if self.tree.selection():
-            self.pause()
-            self.display = self.index = int(self.tree.selection()[0])
-            self.draw()
+        chosen = self.selected()
+        if chosen:
+            focus = self.tree.focus()
+            self.index = int(focus) if focus and int(focus) in chosen else chosen[0]
+            if not self.timer:
+                self.display = self.index
+        self.draw()
+
+    def reorder(self, order, *, first=False):
+        if self.export or order == list(range(len(self.paths))):
+            return
+        self.remember()
+        chosen = set(self.selected())
+        self.paths = [self.paths[i] for i in order]
+        self.index = 0 if first else order.index(self.index)
+        self.rebuild(None if first else [j for j, i in enumerate(order) if i in chosen])
 
     def move(self, offset):
-        other = self.index + offset
-        if not self.export and 0 <= other < len(self.paths):
-            self.paths[self.index], self.paths[other] = self.paths[other], self.paths[self.index]
-            self.index = other
-            self.rebuild()
+        chosen = set(self.selected())
+        order = list(range(len(self.paths)))
+        for i in sorted(chosen, reverse=offset > 0):
+            j = i + offset
+            if 0 <= j < len(order) and order[j] not in chosen:
+                order[i], order[j] = order[j], order[i]
+        self.reorder(order)
 
     def reverse(self):
-        if self.paths and not self.export:
-            self.paths.reverse()
-            self.index = 0
-            self.rebuild()
+        self.reorder(list(reversed(range(len(self.paths)))), first=True)
+
+    def sort_names(self):
+        self.reorder(sorted(range(len(self.paths)), key=lambda i: self.paths[i].name.casefold()))
 
     def remove(self):
-        if self.paths and not self.export:
-            self.paths.pop(self.index)
-            self.rebuild()
+        chosen = set(self.selected())
+        if self.export or not chosen:
+            return
+        self.remember()
+        self.paths = [p for i, p in enumerate(self.paths) if i not in chosen]
+        self.index = min(chosen)
+        self.rebuild()
+
+    def press(self, event):
+        self.cancel_drag()
+        row = self.tree.identify_row(event.y)
+        if (self.export or not row or event.state & 5
+                or self.tree.identify_region(event.x, event.y) not in ('cell', 'tree')):
+            return
+        self.tree.focus_set()
+        self.tree.focus(row)
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+        self.drag = (row, event.y, None)
+        return 'break'
+
+    def cancel_drag(self, event=None):
+        self.drag = None
+        self.drop_line.place_forget()
+
+    def motion(self, event):
+        if not self.drag:
+            return
+        row, start, slot = self.drag
+        if slot is None and abs(start-event.y) < 5:
+            return 'break'
+        height = self.tree.winfo_height()
+        if event.y < self.row_height or event.y > height-16:
+            self.tree.yview_scroll(-1 if event.y < self.row_height else 1, 'units')
+        target = self.tree.identify_row(max(self.row_height, min(height-4, event.y)))
+        if not target:
+            target = str(len(self.paths)-1)
+        box = self.tree.bbox(target)
+        if box:
+            after = event.y >= box[1]+box[3]/2
+            self.drag = row, start, int(target)+after
+            self.drop_line.place(x=0, y=box[1]+after*box[3]-2, relwidth=1)
+        return 'break'
+
+    def release(self, event):
+        if not self.drag:
+            return
+        row, _, slot = self.drag
+        self.cancel_drag()
+        if slot is None:
+            self.tree.selection_set(row)
+        else:
+            chosen = self.selected()
+            selected = set(chosen)
+            rest = [i for i in range(len(self.paths)) if i not in selected]
+            at = slot - sum(i < slot for i in chosen)
+            rest[at:at] = chosen
+            self.reorder(rest)
+        return 'break'
 
     def clear(self, reset=False):
         if self.export or (self.paths and not messagebox.askyesno(
                 '새 작업' if reset else '목록 비우기', '사진 목록을 비울까요? 원본은 유지됩니다.')):
             return
+        self.history.clear()
         self.paths.clear()
         if reset:
             self.pinned.set(False)
@@ -325,6 +488,9 @@ class SequencePanel(ttk.Frame):
                                    f'{self.repeat.get()} · {self.bg.get()} 배경')
 
     def refresh(self, *_):
+        for i in self.icons:
+            self.tree.item(str(i), image='')
+        self.icons.clear()
         self.stamps = None
         self.preview_size = None
         self.sync_size()
@@ -365,6 +531,7 @@ class SequencePanel(ttk.Frame):
             try:
                 self.preview_size, self.frames, self.stamps = future.result()
                 self.sync_size()
+                self.show_icons()
                 self.draw()
                 self.timing()
             except Exception as exc:
@@ -386,9 +553,14 @@ class SequencePanel(ttk.Frame):
 
     def draw(self):
         self.canvas.delete('all')
+        if self.marker is not None:
+            self.tree.set(str(self.marker), 'n', self.marker+1)
+        self.marker = None
         self.counter.configure(text='')
         if self.frames:
-            self.counter.configure(text=f'{self.display+1} / {len(self.frames)}')
+            self.marker = self.display
+            self.tree.set(str(self.display), 'n', f'▶ {self.display+1}')
+            self.counter.configure(text=f'선택 {len(self.tree.selection())}장   ·   화면 {self.display+1} / {len(self.frames)}')
             w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
             frame = self.frames[self.display].copy()
             frame.thumbnail((max(1, w), max(1, h)))
@@ -426,6 +598,8 @@ class SequencePanel(ttk.Frame):
         self.lock(busy)
         for widget in self.controls + self.inputs + [self.save_btn]:
             widget.state(['disabled' if busy else '!disabled'])
+        if not self.history:
+            self.undo_btn.state(['disabled'])
         self.sync_size()
 
     def save(self):
