@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from gif_grid import load_image, publish_new, staged_output
 from worklist import folder_images
@@ -41,31 +41,45 @@ class Thumbnail:
                 result.info.clear()
         return result, original, size
 
-    def save(self, source, folder):
+    def save(self, source, folder, *, next_numbers=None):
         tile, _, size = self.render(source)
         with tile, staged_output(folder) as temp:
             if self.format == 'JPG':
                 tile.save(temp, format='JPEG', quality=90)
             else:
                 tile.save(temp, format='PNG')
-            number = 1
+            # A hint only. publish_new still arbitrates every collision, even
+            # if another process creates a file between two saves.
+            key = Path(source.stem)
+            number = next_numbers.get(key, 1) if next_numbers is not None else 1
             while True:
                 suffix = '' if number == 1 else f'_{number}'
                 dest = Path(folder) / f'{source.stem}_thumbnail{suffix}.{self.format.lower()}'
                 try:
                     publish_new(temp, dest)
+                    if next_numbers is not None:
+                        next_numbers[key] = number + 1
                     return dest, size
                 except FileExistsError:
                     number += 1
 
 
 def export_thumbnails(settings, paths, folder, stop, events):
+    next_numbers = {}
     for i, source in enumerate(paths):
         if stop.is_set():
             break
         try:
-            dest, size = settings.save(source, folder)
+            dest, size = settings.save(source, folder, next_numbers=next_numbers)
         except Exception as exc:
-            events.put((i, None, str(exc) or type(exc).__name__))
+            if isinstance(exc, UnidentifiedImageError):
+                reason = '이미지 형식이나 파일 손상을 확인하세요.'
+            elif isinstance(exc, PermissionError):
+                reason = '원본 읽기 및 저장 폴더 쓰기 권한을 확인하세요.'
+            elif isinstance(exc, FileNotFoundError):
+                reason = '원본 또는 저장 폴더를 찾을 수 없습니다.'
+            else:
+                reason = '썸네일을 만들 수 없습니다.'
+            events.put((i, None, f'{reason} {str(exc) or type(exc).__name__}'))
         else:
             events.put((i, dest, '%d×%d' % size))
