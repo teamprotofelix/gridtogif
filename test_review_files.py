@@ -27,7 +27,8 @@ class ReviewFileTests(unittest.TestCase):
     def test_geometry_round_trip_without_paths(self):
         grid = MeasuredGrid((80, 80), ((1, 31), (38, 68)), ((2, 32), (36, 66)))
         collage = Collage((80, 80), ((2, 3, 38, 77), (40, 3, 76, 32), (40, 35, 76, 77)))
-        for override in (self.item.override, GridOverride(0, 0, 2, 2, grid),
+        touching = MeasuredGrid((80, 80), ((0, 40), (40, 80)), ((0, 39), (40, 80)))
+        for override in (self.item.override, GridOverride(0, 0, 2, 2, touching), GridOverride(0, 0, 2, 2, grid),
                          GridOverride(0, 0, measured=collage)):
             self.item.override = override
             save_reviews(self.path, [self.item])

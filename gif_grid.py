@@ -71,7 +71,14 @@ class MeasuredGrid:
         cell = tuple(spans[0][1]-spans[0][0] for spans in (self.xs, self.ys))
         return Layout(boxes, cell, (0, 0), rows, cols)
 
+    @staticmethod
+    def near_equal(spans):
+        sizes = [b-a for a, b in spans]
+        return max(sizes) <= min(sizes)*1.04
+
     def uniform(self):
+        if any(len({b-a for a, b in spans}) > 1 for spans in (self.xs, self.ys)):
+            return None
         outer = self.xs[0][0]
         gap = self.gaps(self.xs)[0]
         if len(set(self.edges)) == 1 and len(set(self.gaps(self.xs)+self.gaps(self.ys))) == 1:

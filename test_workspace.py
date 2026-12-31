@@ -41,6 +41,24 @@ class WorkspaceTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(self.app.status['text'])
 
+    def test_default_mixed_auto_batch(self):
+        from test_collage import collage
+        from test_unified import scenes
+        app = self.app
+        scenes([(0, 0, 180, 180), (180, 0, 360, 180),
+                (0, 180, 180, 360), (180, 180, 360, 360)]).save(self.paths[0])
+        collage().save(self.paths[1])
+        app.add_files(self.paths)
+        self.wait_preview()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.auto_batch_btn.invoke()
+            self.wait_batch()
+        first, second = app.work.items.values()
+        self.assertIn('2행 × 2열', first.auto_note)
+        self.assertIn('콜라주 4개 영역', second.auto_note)
+        self.assertIsNone(first.job.collage)
+        self.assertIsNone(second.job.collage)
+
     def test_manual_gif_after_auto_hold(self):
         app = self.app
         image = Image.new('RGB', (64, 64))
@@ -85,7 +103,7 @@ class WorkspaceTests(unittest.TestCase):
         app = self.app
         app.add_files(self.paths)
         app.preset(2, 2)
-        app.auto_collage.set(True)
+        app.detection.set('콜라주')
         self.wait_preview()
         with patch.object(self.root, 'report_callback_exception') as errors, \
                 patch('app.messagebox.askyesno', side_effect=[False, True, True]):
@@ -95,12 +113,12 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse(app.work.items)
             self.assertIsNone(app.image)
             self.assertEqual(app.vars['rows'].get(), '2')
-            self.assertTrue(app.auto_collage.get())
+            self.assertEqual(app.detection.get(), '콜라주')
             app.add_files(self.paths)
             app.new_project()
         self.assertFalse(app.work.items)
         errors.assert_not_called()
-        self.assertFalse(app.auto_collage.get())
+        self.assertEqual(app.detection.get(), '자동 판단')
         self.assertEqual({k: v.get() for k, v in app.vars.items()}, app.defaults)
         self.assertTrue(all(p.exists() for p in self.paths))
 
@@ -179,7 +197,7 @@ class WorkspaceTests(unittest.TestCase):
             self.root.update()
             for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, app.auto_batch_btn,
                            app.auto_save_btn, app.manual_btn, app.save_btn, app.play_btn, app.output_combo,
-                           app.format_combo, app.quality_spin, app.collage_toggle]:
+                           app.format_combo, app.quality_spin, app.detection_combo]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
@@ -1049,11 +1067,11 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_preview()
         first, second = app.work.items.values()
         first.override = GridOverride(1, 2)
-        self.assertFalse(app.auto_collage.get())
-        app.collage_toggle.invoke()
+        self.assertEqual(app.detection.get(), '자동 판단')
+        app.detection.set('콜라주')
         app.vars['output'].set('개별 사진')
         app.auto_save_btn.invoke()
-        self.assertTrue(app.collage_toggle.instate(['disabled']))
+        self.assertTrue(app.detection_combo.instate(['disabled']))
         self.wait_batch()
         self.assertEqual(len(list(first.result.glob('*.png'))), len(BOXES))
         self.assertIn('콜라주 4개 영역', first.auto_note)
@@ -1061,7 +1079,7 @@ class WorkspaceTests(unittest.TestCase):
         app.vars['output'].set('GIF')
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
             app.auto_batch_btn.invoke()
-            app.auto_collage.set(False)
+            app.detection.set('일반 격자')
             self.wait_batch()
         with Image.open(first.result) as gif:
             self.assertEqual(gif.n_frames, 4)
@@ -1135,10 +1153,10 @@ class WorkspaceTests(unittest.TestCase):
         image.paste('blue', boxes[0])
         image.paste('red', boxes[1])
         image.save(item.path)
-        app.auto_collage.set(True)
+        app.detection.set('콜라주')
         app.auto_save_btn.invoke()
         self.wait_batch()
-        app.auto_collage.set(False)
+        app.detection.set('일반 격자')
         self.assertEqual(item.state, '확인 필요')
         self.assertTrue(app.save_btn.instate(['disabled']))
 
@@ -1171,7 +1189,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
             app.auto_batch_btn.invoke()
             self.wait_batch()
-        app.auto_collage.set(True)
+        app.detection.set('콜라주')
         second.checked = False
 
         def approve(dialog):

@@ -191,6 +191,7 @@ class Assessment:
     confidence: Confidence
     reason: str
     grid: MeasuredGrid | Collage | None = None
+    broken_divider: bool = False
 
     @property
     def message(self):
@@ -230,7 +231,8 @@ def _check_segments(image, grid, color, corrected=False):
                         pixel = pixels[t, pos] if horizontal else pixels[pos, t]
                         matches += pixel[3] >= 248 and _distance(pixel[:3], color) <= 42
                     if matches < .8*len(points):
-                        return Assessment(Confidence.HOLD, f'{label} 일부가 끊겨 분할을 보류했습니다.')
+                        return Assessment(Confidence.HOLD, f'{label} 일부가 끊겨 분할을 보류했습니다.',
+                                          broken_divider=True)
                     if matches < .95*len(points):
                         warning = f'{label} 일부의 색이 고르지 않습니다.'
                 for pos in (start-1, end):
@@ -479,3 +481,134 @@ def assess_auto_collage(image):
                 if min(profile) < 26:
                     return review('영역 안에 추가 구분선이 의심됩니다.')
     return Assessment(Confidence.HIGH, '여백과 각 사진의 경계가 뚜렷합니다.', collage)
+
+
+def _seams(image, box, vertical):
+    """Locate abrupt, long transitions without assuming a solid gutter colour."""
+    x, y, r, b = box
+    length, cross = (r-x, b-y) if vertical else (b-y, r-x)
+    if length < 128 or cross < 64:
+        return ()
+    # Keep full resolution across the seam, sample along it. Pillow performs
+    # the pixel arithmetic in C even for large source images.
+    size = (length, 128) if vertical else (128, length)
+    strip = image.resize(size, Image.Resampling.NEAREST, box=box).convert('RGB')
+    if vertical:
+        strip = strip.transpose(Image.Transpose.TRANSPOSE)
+    diff = ImageChops.difference(strip, ImageChops.offset(strip, 0, 1))
+    red, green, blue = diff.split()
+    delta = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+
+    def profile(plane):
+        return plane.resize((1, length), Image.Resampling.BOX).tobytes()
+
+    strength = profile(delta)
+    support = profile(delta.point(lambda v: 255 if v >= 18 else 0))
+    margin = max(48, length//14)
+    hits = []
+    for i in range(margin, length-margin):
+        if strength[i] < 38 or support[i] < 195:
+            continue
+        nearby = strength[i-12:i-3] + strength[i+4:i+13]
+        if strength[i] < 3 * sorted(nearby)[len(nearby)//2]:
+            continue
+        if hits and i-hits[-1][1] <= 2:
+            hits[-1] = (hits[-1][0], i)
+        else:
+            hits.append((i, i))
+    # Pair the edges of a light/dark separator. A single hard cut has
+    # zero width. With antialiasing discard only the transition pixels.
+    luminance = profile(strip.convert('L'))
+    cuts = []
+    start = x if vertical else y
+    for left, right in hits:
+        if right-left > 4:
+            continue
+        left += start
+        right += start
+        if cuts and left-cuts[-1][1] <= min(32, margin//2):
+            band = luminance[cuts[-1][1]-start:left-start]
+            if band and (min(band) > 215 or max(band) < 40):
+                cuts[-1] = (cuts[-1][0], right)
+                continue
+        cuts.append((left, right))
+    return tuple(cuts)
+
+
+def _scene_layout(image):
+    """Try edge-to-edge photo sheets and T junctions on opaque inputs."""
+    w, h = image.size
+    if min(w, h) < 128 or w*h > 40_000_000 or max(w, h) > 65535:
+        return None
+    if image.getchannel('A').getextrema()[0] != 255:
+        return None
+
+    def spans(box, vertical):
+        lo, hi = (box[0], box[2]) if vertical else (box[1], box[3])
+        cuts = _seams(image, box, vertical)
+        return tuple(zip([lo]+[b for a, b in cuts], [a for a, b in cuts]+[hi]))
+
+    full = (0, 0, w, h)
+    xs, ys = spans(full, True), spans(full, False)
+    if max(len(xs), len(ys)) > 12 or len(xs) == len(ys) == 1:
+        return None
+    boxes = []
+    if len(xs) > 1 and len(ys) > 1:
+        boxes = [(x, y, r, b) for y, b in ys for x, r in xs]
+    elif len(xs) > 1:
+        for x, r in xs:
+            boxes.extend((x, y, r, b) for y, b in spans((x, 0, r, h), False))
+    else:
+        for y, b in ys:
+            boxes.extend((x, y, r, b) for x, r in spans((0, y, w, b), True))
+    # Require evidence in both directions. A horizon or a lone stripe
+    # through a photograph never suffices.
+    if not 3 <= len(boxes) <= 144 or len(boxes) == max(len(xs), len(ys)):
+        return None
+    for box in boxes:
+        x, y, r, b = box
+        if min(r-x, b-y) < 48:
+            return None
+        sample = image.resize((32, 32), Image.Resampling.NEAREST, box=box)
+        if max(ImageStat.Stat(sample).stddev[:3]) < 15:
+            return None
+    if MeasuredGrid.near_equal(xs) and MeasuredGrid.near_equal(ys) and min(len(xs), len(ys)) > 1:
+        grid = MeasuredGrid(image.size, xs, ys)
+    else:
+        grid = Collage(image.size, tuple(sorted(boxes, key=lambda box: (box[1], box[0]))))
+    return Assessment(Confidence.HIGH, '두 방향의 선명한 사진 경계를 찾았습니다.', grid)
+
+
+def assess_unified(image):
+    """Prefer validated dividers. Never upgrade a tentative regular grid."""
+    grid = assess_grid(image)
+    if grid.broken_divider or grid.confidence is not Confidence.HOLD:
+        return grid
+    collage = assess_auto_collage(image)
+    if collage.confidence is Confidence.HIGH:
+        return collage
+    rgba = image if image.mode == 'RGBA' else image.convert('RGBA')
+    scene = _scene_layout(rgba)
+    if collage.confidence is Confidence.REVIEW:
+        # Soft white gutters can yield a low-contrast mask. Only accept
+        # when independent edge measurements confirm every rectangle.
+        if not scene or not isinstance(scene.grid, MeasuredGrid):
+            return collage
+        measured = scene.grid
+        boxes = measured.layout(image.size, *measured.dimensions).boxes
+        if len(boxes) != len(collage.grid.boxes):
+            return collage
+        xs = list(measured.xs)
+        ys = list(measured.ys)
+        for i, (a, b) in enumerate(zip(boxes, collage.grid.boxes)):
+            if any(abs(u-v) > (10 if u == edge else 2)
+                   for u, v, edge in zip(a, b, (0, 0, *image.size))):
+                return collage
+            row, col = divmod(i, len(xs))
+            xs[col] = max(xs[col][0], b[0]), min(xs[col][1], b[2])
+            ys[row] = max(ys[row][0], b[1]), min(ys[row][1], b[3])
+        if not all(MeasuredGrid.near_equal(axis) for axis in (xs, ys)):
+            return collage
+        return Assessment(Confidence.HIGH, '사진 경계와 여백 위치가 일치합니다.',
+                          MeasuredGrid(image.size, tuple(xs), tuple(ys)))
+    return scene or grid
