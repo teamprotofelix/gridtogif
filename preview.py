@@ -88,13 +88,13 @@ class PreviewCache:
             result = self.assessments[request.collage]
             if result.grid is None:
                 hint = result.confidence.value + ' · 수동 예시'
-                warning = f'{hint} · {result.reason} 수동 설정에서 확인하세요.'
+                warning = f'{hint} · {result.reason} 사선·겹침은 이 파일만 조정 → 영역 편집에서 직접 지정하세요.'
                 try:
                     settings.plan(self.original)
                 except ValueError:
                     settings = replace(settings, measured=None, rows=1, cols=1, outer=0, gutter=0, limit=0)
                     hint = result.confidence.value + ' · 원본'
-                    warning = f'{hint} · {result.reason} 수동 설정에서 확인하세요.'
+                    warning = f'{hint} · {result.reason} 사선·겹침은 이 파일만 조정 → 영역 편집에서 직접 지정하세요.'
             else:
                 settings, warning = detected_settings(settings, result.grid)
                 if result.confidence is not Confidence.HIGH:

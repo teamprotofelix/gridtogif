@@ -94,9 +94,41 @@ def generate(folder, *, cohort=0):
     (folder / 'cases.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
 
 
+def generate_pairs(folder, *, cohort=0):
+    """Match each obstructed view with a collage of the same geometry."""
+    folder.mkdir(parents=True, exist_ok=False)
+    cases = []
+    for index in range(cohort*30, (cohort+1)*30):
+        rng = Random(f'controls32-{index}')
+        w, h = rng.randint(380, 540), rng.randint(320, 440)
+        x, y = rng.randint(w//3, w*2//3), rng.randint(h//3, h*2//3)
+        gap = rng.randint(3, 9)
+        boxes = [(0, 0, x, y), (x+gap, 0, w, y), (0, y+gap, x, h), (x+gap, y+gap, w, h)]
+        if index % 3 == 1:
+            boxes = [(0, 0, x, h), boxes[1], boxes[3]]
+        if index % 3 == 2:
+            boxes = [(0, 0, w, y), *boxes[2:]]
+        for group in ('view', 'photos'):
+            color = ['#1c1c1c', 'white', '#936040', '#888888'][index % 4]
+            sheet = Image.new('RGB', (w, h), color)
+            background = scene((w, h), rng)
+            for box in boxes:
+                a, b, c, d = box
+                panel = background.crop(box) if group == 'view' else scene((c-a, d-b), rng)
+                sheet.paste(panel, box)
+            source = f'{group}-{index}'
+            filename = source + ('.png' if index % 2 else '.jpg')
+            sheet.save(folder / filename, quality=85)
+            cases.append(dict(source=source, file=filename, boxes=boxes if group == 'photos' else [],
+                              split='validation' if cohort else 'dev'))
+    (folder / 'cases.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--cohort', type=int, choices=range(100), metavar='0..99', default=0)
+    parser.add_argument('--pairs', action='store_true', help='paired window and collage controls')
     args = parser.parse_args()
-    generate(args.folder, cohort=args.cohort)
+    builder = generate_pairs if args.pairs else generate
+    builder(args.folder, cohort=args.cohort)

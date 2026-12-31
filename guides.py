@@ -537,6 +537,10 @@ def _seams(image, box, vertical):
             band = luminance[cuts[-1][1]-start:left-start]
             # A coloured gutter can have the same mean as a textured tile.
             # Check the full sampled band for low variation on all channels.
+            if len(band) >= 4 and (min(band[1:-1]) > 225 or max(band[1:-1]) < 30):
+                # Ignore the two antialiased edges of a narrow separator.
+                cuts[-1] = (cuts[-1][0], right)
+                continue
             if band and (min(band) > 215 or max(band) < 40 or (
                     len(band) >= 2 and max(ImageStat.Stat(strip.crop(
                         (0, cuts[-1][1]-start, strip.width, left-start))).stddev) <= 15)):
@@ -706,6 +710,43 @@ def _tee_candidate(image, pair, triple):
     return False
 
 
+def _nested_panels(image, boxes, vertical, separator):
+    """One extra level inside a strip, with a matching, solid divider."""
+    a, b = separator
+    if not 2 <= b-a <= 32 or not 3 <= len(boxes) <= 12:
+        return boxes
+
+    def band(box, lo, hi):
+        x, y, r, bottom = box
+        mid = (lo+hi)//2
+        region = (mid, y, mid+1, bottom) if vertical else (x, mid, r, mid+1)
+        sample = image.resize((1, 64) if vertical else (64, 1),
+                              Image.Resampling.NEAREST, box=region)
+        stat = ImageStat.Stat(sample)
+        if max(stat.stddev[:3]) <= 18:
+            return stat.mean[:3]
+
+    color = band((0, 0, *image.size), a, b)
+    if color is None:
+        return boxes
+    result = []
+    for box in boxes:
+        x, y, r, bottom = box
+        cuts = _seams(image, box, vertical)
+        if len(cuts) != 1:
+            result.append(box)
+            continue
+        lo, hi = cuts[0]
+        ink = band(box, lo, hi) if 2 <= hi-lo <= 32 else None
+        if ink is None or _distance(color, ink) > 32:
+            result.append(box)
+        elif vertical:
+            result.extend(((x, y, lo, bottom), (hi, y, r, bottom)))
+        else:
+            result.extend(((x, y, r, lo), (x, hi, r, bottom)))
+    return result
+
+
 def _scene_layout(image, *, refine=True):
     """Try edge-to-edge photo sheets and T junctions on opaque inputs."""
     w, h = image.size
@@ -740,6 +781,10 @@ def _scene_layout(image, *, refine=True):
         for y, b in ys:
             bounds = (xs[0][0], y, xs[0][1], b)
             boxes.extend((x, y, r, b) for x, r in spans(bounds, True))
+    if min(len(xs), len(ys)) == 1:
+        vertical = len(xs) > 1
+        axis = xs if vertical else ys
+        boxes = _nested_panels(image, boxes, vertical, (axis[0][1], axis[1][0]))
     return _validated_scene(image, boxes, xs, ys)
 
 
@@ -851,9 +896,99 @@ def _continuous_cross(image, grid):
     return dark and aligned_total < .75 * control_total
 
 
+def _adjacent_edges(boxes):
+    """Shared subsegments of a divider, including partial T junctions."""
+    for vertical in (True, False):
+        axis = 0 if vertical else 1
+        other = 1-axis
+        for left in boxes:
+            a = left[axis+2]
+            if a-left[axis] < 20:
+                continue
+            for right in boxes:
+                b = right[axis]
+                if not 2 <= b-a <= 24 or right[axis+2]-b < 20:
+                    continue
+                lo = max(left[other], right[other])
+                hi = min(left[other+2], right[other+2])
+                if hi-lo >= 40:
+                    yield vertical, a, b, lo, hi
+
+
+def _strip_evidence(image, vertical, a, b, lo, hi):
+    """Compare colour and luminance contours with a spatially shifted control."""
+    def strip(start, end):
+        box = (start, lo, end, hi) if vertical else (lo, start, hi, end)
+        sample = image.resize((1, 24) if vertical else (24, 1), Image.Resampling.BOX, box=box)
+        return sample.convert('RGB')
+
+    def difference(first, second):
+        return sum(ImageChops.difference(first, second).tobytes()) / 72
+
+    def contours(sample):
+        grey = sample.convert('L').tobytes()
+        return [y-x for x, y in zip(grey, grey[1:])]
+
+    scores = []
+    for width in (4, 16):
+        left, right = strip(a-width-2, a-2), strip(b+2, b+width+2)
+        aligned = difference(left, right)
+        shifted = sum(difference(left, ImageChops.offset(right, 0, n) if vertical else
+                                 ImageChops.offset(right, n, 0)) for n in (6, 12, 18)) / 3
+        edge = sum(abs(x-y) for x, y in zip(contours(left), contours(right))) / 23
+        # Similar material can change brightness without changing hue.
+        def chroma(sample):
+            return sample.convert('YCbCr').split()[1:]
+        chroma_delta = sum(sum(ImageChops.difference(x, y).tobytes())
+                           for x, y in zip(chroma(left), chroma(right))) / 48
+        scores.append((aligned, shifted, edge, chroma_delta))
+    dark = max(strip(a, b).tobytes()) < 85
+    return dark, scores
+
+
+def _continuous_scene(image, grid):
+    if min(image.size) < 96:
+        return False
+    dims = grid.dimensions if isinstance(grid, MeasuredGrid) else ()
+    boxes = grid.layout(image.size, *dims).boxes
+    if not 3 <= len(boxes) <= 36:
+        return False
+    aligned = [0, 0]
+    textured = dark_count = related = muted = total = 0
+    for vertical, a, b, lo, hi in _adjacent_edges(boxes):
+        dark, scores = _strip_evidence(image, vertical, a, b, lo, hi)
+        total += 1
+        dark_count += dark
+        # The stem of a T has just one shared segment. Strongly matching
+        # contours across this short divider suggest one uninterrupted panel.
+        if (len(boxes) == 3 and hi-lo < .85 * (image.height if vertical else image.width)
+                and all(control >= 20 and delta < .35*control and edge < 8
+                        for delta, control, edge, _ in scores)):
+            return True
+        # Require variation along the line. Two solid tiles are not evidence.
+        if all(control >= 8 and delta < .45*control and edge < 18
+               for delta, control, edge, _ in scores):
+            aligned[int(vertical)] += 1
+        if all(control >= 12 for _, control, _, _ in scores):
+            textured += 1
+        if any(control >= 12 and delta < .75*control for delta, control, _, _ in scores):
+            related += 1
+        if all(delta < 45 and 3 < edge < 18 and chroma < 8
+               for delta, _, edge, chroma in scores):
+            muted += 1
+
+    if sum(aligned) >= 2:
+        return True
+    # Broad dark bars can obscure fine detail. Require several independent
+    # matches and texture on both axes before requesting a manual check.
+    return (total >= 3 and dark_count == total and
+            ((textured >= 3 and related >= 2) or muted == total))
+
+
 def assess_unified(image):
     result = _unified_candidate(image)
-    if result.confidence is Confidence.HIGH and _continuous_cross(image, result.grid):
+    if result.confidence is Confidence.HIGH and (
+            _continuous_cross(image, result.grid) or _continuous_scene(image, result.grid)):
         return Assessment(Confidence.REVIEW,
-                          '창틀처럼 선 양쪽의 장면이 이어집니다. 4개 영역을 확인하세요.', result.grid)
+                          '창틀처럼 선 양쪽의 장면이 이어집니다. 이 파일만 조정에서 영역을 확인하세요.', result.grid)
     return result

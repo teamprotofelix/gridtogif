@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import ImageTk
-from gif_grid import Collage, grid_layout, load_image, save_gif, single_destination
+from gif_grid import Collage, MeasuredGrid, grid_layout, load_image, save_gif, single_destination
 from collage_editor import CollageEditor
 from sequence_panel import SequencePanel
 from thumbnail_panel import ThumbnailPanel
@@ -156,8 +156,9 @@ class GridDialog(simpledialog.Dialog):
         self.apply_btn.configure(state='disabled' if held else 'normal')
         color = ACCENT if result.confidence is Confidence.HIGH else '#ffd15f'
         self.verdict.configure(text=result.message, foreground=color)
+        self.edit_btn.configure(style='Primary.TButton' if held else 'TButton')
         if held:
-            self.note.configure(text='기존 설정을 유지합니다. 영역 편집에서 직접 그리거나 취소하세요.')
+            self.note.configure(text='사선이나 겹침이 있으면 영역 편집에서 겹치지 않는 직사각형을 직접 그리세요.')
 
     def sync_measurement(self):
         for field in self.inputs:
@@ -255,6 +256,9 @@ class GridDialog(simpledialog.Dialog):
 
     def edit_boxes(self):
         current = self.measured if isinstance(self.measured, Collage) else None
+        if isinstance(self.measured, MeasuredGrid):
+            grid = self.measured
+            current = Collage(self.image.size, grid.layout(self.image.size, *grid.dimensions).boxes)
         result = CollageEditor(self, self.image, current).result
         if result is not None:
             self.set_collage(Assessment(Confidence.REVIEW,
