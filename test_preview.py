@@ -24,6 +24,40 @@ class PreviewTests(unittest.TestCase):
         settings = Settings(1, 2, 0, 0, 200, 0, 0, False, False, False, True, 'white')
         self.request = Request(self.path, settings, (160, 90), (80, 80))
 
+    def test_auto_cache_and_limit(self):
+        from batch import analyze, Job, process
+        from test_measured import sheet
+        image, boxes = sheet((2, 4), (3,), (1, 2, 3, 4))
+        image.save(self.path)
+        cache = PreviewCache()
+        with patch('preview.analyze', wraps=analyze) as detect:
+            for mode in ('gif', 'photos'):
+                settings = replace(self.request.settings, output=mode, column_first=True,
+                                   reverse=True, pingpong=True, limit=4)
+                req = replace(self.request, automatic=True, settings=settings)
+                result = cache.compute(req)
+                self.assertEqual(result.layout.boxes, boxes)
+                self.assertIsNotNone(result.digest)
+                job = Job('id', self.path, settings, self.path.parent, True, None)
+                update = process(job, lambda _: None)
+                self.assertEqual(update.state, '완료')
+                self.assertEqual((result.layout, result.order), update.job.settings.plan(image))
+            limited = cache.compute(replace(req, settings=replace(settings, limit=7)))
+            self.assertIn('6 이하', limited.warning)
+            self.assertIsNone(limited.digest)
+            self.assertEqual(detect.call_count, 1)
+            cache.compute(replace(req, collage=False))
+            self.assertEqual(detect.call_count, 2)
+
+    def test_no_candidate_preserves_manual_example(self):
+        from guides import Assessment, Confidence
+        with patch('preview.analyze', return_value=Assessment(Confidence.HOLD, '불명확')):
+            result = PreviewCache().compute(replace(self.request, automatic=True))
+        self.assertIn('수동 예시', result.hint)
+        self.assertIn('불명확', result.warning)
+        self.assertEqual(result.order, [0, 1])
+        self.assertIsNone(result.digest)
+
     def test_cache_dependencies(self):
         cache = PreviewCache()
         req = self.request

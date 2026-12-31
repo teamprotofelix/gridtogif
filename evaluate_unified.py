@@ -10,6 +10,7 @@ from PIL import Image
 from batch import Job, Settings, process
 from gif_grid import MeasuredGrid, load_image, make_frame, validate_output
 from guides import Confidence, assess_unified
+from preview import PreviewCache, Request
 
 
 def cases_for(cases, split):
@@ -46,10 +47,14 @@ def verify_exports(path, image, boxes):
         for mode in ('photos', 'gif'):
             settings = Settings(1, 1, 0, 0, 200, 0, 160, False, False, False, True,
                                 'white', output=mode)
+            preview = PreviewCache().compute(Request(path, settings, (400, 400), (200, 200),
+                                                     automatic=True))
             update = process(Job('eval', path, settings, Path(folder), True, None), lambda _: None)
             if update.state != '완료':
                 raise ValueError((path, update.state, update.error))
             layout, order = update.job.settings.plan(image)
+            if not preview.digest or preview.layout != layout or preview.order != order:
+                raise ValueError((path, mode, 'preview mismatch'))
             if layout.boxes != boxes or list(order) != list(range(len(boxes))):
                 raise ValueError((path, mode, 'order'))
             if mode == 'photos':

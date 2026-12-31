@@ -271,9 +271,32 @@ def pixel_digest(image):
 
 def changed_review(job, image):
     if job.review_digest is not None and pixel_digest(image) != job.review_digest:
+        if job.automatic:
+            return Update(job, '확인 필요', cause='미리보기 후 원본이 변경됐습니다. 경계를 다시 확인하세요.')
         return Update(replace(job, collage=isinstance(job.settings.measured, Collage)),
                       '확인 필요', cause='검토 후 원본이 변경됐습니다. 경계를 다시 확인하세요.')
     return None
+
+
+def analyze(image, collage):
+    detect = {None: assess_unified, True: assess_auto_collage, False: assess_grid}
+    return detect[collage](image)
+
+
+def detected_settings(settings, grid):
+    """Shared geometry for preview and export. An excessive limit blocks export."""
+    if isinstance(grid, Collage):
+        count = len(grid.boxes)
+        label = f'콜라주 {count}장'
+        settings = replace(settings, measured=grid)
+    else:
+        rows, cols = grid.dimensions
+        count = rows * cols
+        label = f'{rows}행 × {cols}열'
+        settings = replace(settings, rows=rows, cols=cols, outer=0, gutter=0, measured=grid)
+    if settings.limit > count:
+        return replace(settings, limit=0), f'{label}입니다. 프레임 수를 {count} 이하로 줄이세요.'
+    return settings, ''
 
 
 def process(job, notify):
@@ -288,23 +311,12 @@ def process(job, notify):
             if job.automatic:
                 # Analyze and encode the same decoded pixels, even if the file
                 # is replaced while this job is running.
-                detect = {None: assess_unified, True: assess_auto_collage, False: assess_grid}
-                assessment = detect[job.collage](image)
+                assessment = analyze(image, job.collage)
                 if assessment.confidence is not Confidence.HIGH or assessment.grid is None:
                     return Update(job, assessment.confidence.value, cause=assessment.reason)
-                grid = assessment.grid
-                if isinstance(grid, Collage):
-                    count = len(grid.boxes)
-                    label = f'콜라주 {count}장'
-                    settings = replace(settings, measured=grid)
-                else:
-                    rows, cols = grid.dimensions
-                    count = rows * cols
-                    label = f'{rows}행 × {cols}열'
-                    settings = replace(settings, rows=rows, cols=cols, outer=0, gutter=0, measured=grid)
-                if settings.limit > count:
-                    return Update(job, '확인 필요',
-                                  cause=f'{label}입니다. 프레임 수를 {count} 이하로 줄이세요.')
+                settings, warning = detected_settings(settings, assessment.grid)
+                if warning:
+                    return Update(job, '확인 필요', cause=warning)
                 job = replace(job, settings=settings)
             layout, order = settings.plan(image)
             stage = 'write'
