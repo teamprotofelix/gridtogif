@@ -320,3 +320,21 @@ python -m unittest -v
 그래픽 환경에서 `python benchmark_preview.py`를 실행하면 합성 4K PNG 두 장을 30회 번갈아 표시하면서 50ms 주기 Tk 타이머의 추가 지연(p95 및 최대)을 측정합니다. 첫 미리보기는 측정에서 제외합니다. 결과는 이미지가 완성되기까지 걸린 시간과 다릅니다.
 
 화면은 `app.py`, 사진 묶기는 `sequence_panel.py`와 `sequence.py`, 미리보기 계산은 `preview.py`, 목록은 `worklist.py`, 일괄 작업은 `batch.py`, 분할과 GIF 인코딩은 `gif_grid.py`에서 관리합니다.
+
+## 통합 인식 검증
+
+**자동 판단**은 압축된 사진의 흰색 외곽과 색이 있는 구분선의 양쪽 끝을 검사합니다. 어두운 십자선 양쪽의 장면이 이어지면 **확인 필요**로 분류할 수 있습니다. **이 파일만 조정**에서 제안된 영역을 확인하고 필요하면 **영역 편집**으로 보정하세요.
+
+`python evaluate_unified.py cases.json validation --verify`로 자동 판단과 저장 결과를 로컬에서 확인합니다. 개발용은 `validation` 대신 `dev`를 지정하세요. 이미지와 JSON은 자동으로 전송되지 않습니다.
+
+```json
+[
+  {"source":"sheet1","split":"dev","file":"sheet1.png","boxes":[[0,0,80,80],[82,0,162,80],[0,82,80,162],[82,82,162,162]]},
+  {"source":"view1","split":"validation","file":"view1.jpg","boxes":[]}
+]
+```
+
+- 경로는 JSON 기준입니다. 같은 원본의 축소본·압축본·재배열본에는 같은 source를 지정합니다. source나 파일명이 두 집합에 걸치면 평가를 중지합니다.
+- boxes에는 EXIF 방향 보정 후 왼쪽·위·오른쪽·아래 좌표를 저장 순서대로 적습니다. 오른쪽과 아래는 제외합니다. 단일 사진은 빈 배열입니다.
+- 자동 저장 후보 중 장수와 순서가 맞고 모든 좌표 오차가 2px 이내이면 correct, 그 외에는 wrong입니다. 단일 사진의 자동 저장도 wrong에 포함됩니다. review와 hold는 저장하지 않은 경우입니다. 장수가 다르면 최대 좌표 오차는 null입니다.
+- --verify는 임시 폴더에 두 형식을 실제로 저장합니다. PNG 픽셀과 GIF 프레임의 순서·크기·색상·시간을 다시 읽어 검사합니다. 검증용 GIF의 최대 변은 160px입니다.
