@@ -192,6 +192,7 @@ class Assessment:
     reason: str
     grid: MeasuredGrid | Collage | None = None
     broken_divider: bool = False
+    alternative: Collage | None = None
 
     @property
     def message(self):
@@ -571,36 +572,141 @@ def _flat_band(strip, cut):
     return cut, cut
 
 
-def _white_frame(image, xs, ys):
-    """Recover narrow white margins lost to JPEG noise in the mask pass."""
+def _frame_spans(image, xs, ys):
+    """Measure each outer edge against a uniform internal separator."""
     w, h = image.size
     if min(w, h) < 96:
         return xs, ys
+    colors = []
     for spans, vertical in ((xs, True), (ys, False)):
-        a, b = spans[0][1], spans[1][0]
-        # Ignore boundary pixels blended into the neighbouring photos.
-        if b-a >= 5:
-            a, b = a+2, b-2
-        box = (a, 0, b, h) if vertical else (0, a, w, b)
-        if b <= a or min(image.resize((1, 1), Image.Resampling.BOX, box=box).getpixel((0, 0))[:3]) < 230:
-            return xs, ys
+        for (_, a), (b, _) in zip(spans, spans[1:]):
+            if b-a < 2:
+                continue
+            mid = (a+b)//2
+            box = (mid, 0, mid+1, h) if vertical else (0, mid, w, mid+1)
+            sample = image.resize((1, 64) if vertical else (64, 1),
+                                  Image.Resampling.NEAREST, box=box)
+            stats = ImageStat.Stat(sample)
+            if max(stats.stddev[:3]) <= 16:
+                colors.append(stats.mean[:3])
+    if not colors or any(_distance(c, colors[0]) > 28 for c in colors):
+        return xs, ys
     limit = min(32, min(w, h)//16)
-    widths = []
-    for box, size in [((0, 0, limit, h), (limit, 1)), ((w-limit, 0, w, h), (limit, 1)),
-                      ((0, 0, w, limit), (1, limit)), ((0, h-limit, w, h), (1, limit))]:
-        profile = image.resize(size, Image.Resampling.BOX, box=box).convert('L').tobytes()
-        if len(widths) % 2:
-            profile = profile[::-1]
-        width = next((i for i, value in enumerate(profile) if value < 235), limit)
-        if not 0 < width < limit or profile[width] > 215:
-            return xs, ys
-        widths.append(width)
-    left, right, top, bottom = widths
-    return (((left, xs[0][1]), *xs[1:-1], (xs[-1][0], w-right)),
-            ((top, ys[0][1]), *ys[1:-1], (ys[-1][0], h-bottom)))
+
+    def width(box, vertical, reverse):
+        size = (limit, 64) if vertical else (64, limit)
+        strip = image.resize(size, Image.Resampling.NEAREST, box=box)
+        if vertical:
+            strip = strip.transpose(Image.Transpose.TRANSPOSE)
+        pixels = strip.load()
+        partial = False
+        for depth in range(limit):
+            pos = limit-1-depth if reverse else depth
+            hits = sum(_distance(pixels[i, pos][:3], colors[0]) <= 32 for i in range(64))
+            if hits < 54:
+                # One antialiased pixel may sit between margin and photo.
+                if depth and not partial and hits > 16 and depth+1 < limit:
+                    partial = True
+                    continue
+                return depth
+        return 0
+
+    left = width((0, 0, limit, h), True, False)
+    right = width((w-limit, 0, w, h), True, True)
+    top = width((0, 0, w, limit), False, False)
+    bottom = width((0, h-limit, w, h), False, True)
+
+    def trim(spans, start, end):
+        return tuple((max(a, start), min(b, end)) for a, b in spans)
+
+    return trim(xs, left, w-right), trim(ys, top, h-bottom)
 
 
-def _scene_layout(image):
+def _reduced_boxes(image):
+    """Compare at a second resolution without recursing or cropping resized pixels."""
+    w, h = image.size
+    if min(w, h) < 112:
+        return ()
+    reduced = image.resize((w//2, h//2), Image.Resampling.LANCZOS)
+    scene = _scene_layout(reduced, refine=False)
+    if not scene:
+        return ()
+    grid = scene.grid
+    dims = grid.dimensions if isinstance(grid, MeasuredGrid) else ()
+    boxes = grid.layout(reduced.size, *dims).boxes
+    return tuple(tuple(round(v * image.size[i % 2] / reduced.size[i % 2])
+                       for i, v in enumerate(box)) for box in boxes)
+
+
+def _matches(boxes, reference, tolerance):
+    return len(boxes) == len(reference) and all(
+        abs(u-v) <= tolerance for a, b in zip(boxes, reference) for u, v in zip(a, b))
+
+
+def _supported_cut(image, box, vertical, cut):
+    """Require a sustained local contrast peak across a possible blurred seam."""
+    a, b, c, d = box
+    if vertical:
+        a, b, c, d = b, a, d, c
+    if min(c-a, cut-b, d-cut) < 24:
+        return False
+    pixels = image.load()
+    samples = _samples(a, c)
+
+    def contrast(y):
+        def pixel(x, pos):
+            return pixels[pos, x] if vertical else pixels[x, pos]
+        return [_distance(pixel(x, y-2), pixel(x, y+1)) for x in samples]
+
+    background = sum(contrast(cut-7) + contrast(cut+7)) / (2*len(samples))
+    for y in range(cut-1, cut+2):
+        values = contrast(y)
+        if (sum(v >= 18 for v in values) >= .75*len(samples)
+                and sum(values) >= max(30, 2.5*background)*len(samples)):
+            return True
+    return False
+
+
+def _middle_split(image, columns):
+    """Bridge a missing middle cut only with local and second-scale evidence."""
+    if len(columns) != 3 or [len(col) for col in columns] != [2, 1, 2]:
+        return None
+    left, middle, right = columns
+    if any(abs(left[i][j]-right[i][j]) > 2 for i, j in ((0, 3), (1, 1))):
+        return None
+    x, y, r, b = middle[0]
+    end = round((left[0][3]+right[0][3])/2)
+    start = round((left[1][1]+right[1][1])/2)
+    if start-end > 2 or not _supported_cut(image, middle[0], False, end):
+        return None
+    boxes = (left[0], (x, y, r, end), right[0], left[1], (x, start, r, b), right[1])
+    if _matches(boxes, _reduced_boxes(image), 3):
+        return boxes
+
+
+def _tee_candidate(image, pair, triple):
+    """Retain one panel intact. Confirm the split inside the other at both scales."""
+    for i, intact in enumerate(pair):
+        for j, candidate in enumerate(triple):
+            if not _matches([intact], [candidate], 2):
+                continue
+            parts = [box for k, box in enumerate(triple) if k != j]
+            vertical = parts[0][2] <= parts[1][0]
+            first, last = sorted(parts, key=lambda box: box[0 if vertical else 1])
+            parent = pair[1-i]
+            if not _matches([parent], [(*first[:2], *last[2:])], 2):
+                continue
+            axis = 1 if vertical else 0
+            if any(abs(part[k]-parent[k]) > 2 for part in parts for k in (axis, axis+2)):
+                continue
+            cut = first[2 if vertical else 3]
+            if (_supported_cut(image, parent, vertical, cut)
+                    and _matches(triple, _reduced_boxes(image), 3)):
+                return True
+    return False
+
+
+def _scene_layout(image, *, refine=True):
     """Try edge-to-edge photo sheets and T junctions on opaque inputs."""
     w, h = image.size
     if min(w, h) < 56 or w*h > 40_000_000 or max(w, h) > 65535:
@@ -617,16 +723,27 @@ def _scene_layout(image):
     xs, ys = spans(full, True), spans(full, False)
     if max(len(xs), len(ys)) > 12 or len(xs) == len(ys) == 1:
         return None
+    xs, ys = _frame_spans(image, xs, ys)
     boxes = []
     if len(xs) > 1 and len(ys) > 1:
-        xs, ys = _white_frame(image, xs, ys)
         boxes = [(x, y, r, b) for y, b in ys for x, r in xs]
     elif len(xs) > 1:
+        columns = []
         for x, r in xs:
-            boxes.extend((x, y, r, b) for y, b in spans((x, 0, r, h), False))
+            bounds = (x, ys[0][0], r, ys[0][1])
+            columns.append([(x, y, r, b) for y, b in spans(bounds, False)])
+        repaired = _middle_split(image, columns) if refine else None
+        if repaired:
+            return _validated_scene(image, repaired, xs, ys)
+        boxes = [box for column in columns for box in column]
     else:
         for y, b in ys:
-            boxes.extend((x, y, r, b) for x, r in spans((0, y, w, b), True))
+            bounds = (xs[0][0], y, xs[0][1], b)
+            boxes.extend((x, y, r, b) for x, r in spans(bounds, True))
+    return _validated_scene(image, boxes, xs, ys)
+
+
+def _validated_scene(image, boxes, xs, ys):
     # Require evidence in both directions. A horizon or a lone stripe
     # through a photograph never suffices.
     if not 3 <= len(boxes) <= 144 or len(boxes) == max(len(xs), len(ys)):
@@ -662,6 +779,11 @@ def _unified_candidate(image):
             return collage
         measured = scene.grid
         if isinstance(measured, Collage):
+            if len(collage.grid.boxes) == 2 and len(measured.boxes) == 3:
+                if _tee_candidate(rgba, collage.grid.boxes, measured.boxes):
+                    return Assessment(Confidence.HIGH, '두 해상도에서 T자 경계를 확인했습니다.', measured)
+                return Assessment(Confidence.REVIEW, '두 장과 세 장 후보를 이 파일만 조정에서 비교하세요.',
+                                  collage.grid, alternative=measured)
             pairs = list(zip(measured.boxes, collage.grid.boxes))
             if (len(measured.boxes) != len(collage.grid.boxes)
                     or any(abs(u-v) > 2 for a, b in pairs for u, v in zip(a, b))):

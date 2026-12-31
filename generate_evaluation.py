@@ -79,21 +79,24 @@ def fixture(group, index):
     return image, boxes
 
 
-def generate(folder):
+def generate(folder, *, cohort=0):
     folder.mkdir(parents=True, exist_ok=False)
     cases = []
     for group in GROUPS:
         for index in range(10):
+            index += 10 * cohort
             image, boxes = fixture(group, index)
             source = f'{group}-{index}'
             name = source + ('.png' if index % 2 == 0 else '.jpg')
             image.save(folder / name, quality=85)
             cases.append(dict(source=source, file=name, boxes=boxes,
-                              split='dev' if index < 6 else 'validation'))
+                              split='dev' if index % 10 < 6 else 'validation'))
     (folder / 'cases.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
-    generate(parser.parse_args().folder)
+    parser.add_argument('--cohort', type=int, choices=range(100), metavar='0..99', default=0)
+    args = parser.parse_args()
+    generate(args.folder, cohort=args.cohort)
