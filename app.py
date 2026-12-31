@@ -364,6 +364,9 @@ class GridDialog(simpledialog.Dialog):
         if self.analysis_job is not None:
             self.after_cancel(self.analysis_job)
         super().destroy()
+        # Tk objects must be released here, not by cyclic GC in an export worker.
+        self.values.clear()
+        self.mask = self.advance_var = self.photo = None
 
     def buttonbox(self):
         row = ttk.Frame(self, padding=8)

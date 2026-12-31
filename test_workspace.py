@@ -1484,6 +1484,7 @@ class WorkspaceTests(unittest.TestCase):
                 observed.append(editor.boxes.copy())
                 editor.fields[2].set('15')
                 editor.ok()
+                observed.append((len(editor.fields), editor.photo))
             finally:
                 if editor.winfo_exists():
                     editor.cancel()
@@ -1504,7 +1505,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch('app.messagebox.askyesno', return_value=True):
             app.adjust_btn.invoke()
         expected = ((15, 1, 30, 29), (2, 2, 14, 28))
-        self.assertEqual(observed, [False, [(2, 2, 14, 28), (15, 1, 29, 29)], expected, expected])
+        self.assertEqual(observed, [False, [(2, 2, 14, 28), (15, 1, 29, 29)], (0, None), expected, expected])
         self.assertEqual(item.override.measured.boxes, expected)
         app.vars['output'].set('개별 사진')
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
