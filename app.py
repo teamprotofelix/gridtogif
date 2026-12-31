@@ -12,6 +12,7 @@ from PIL import ImageTk
 from gif_grid import Collage, grid_layout, load_image, save_gif, single_destination
 from collage_editor import CollageEditor
 from sequence_panel import SequencePanel
+from thumbnail_panel import ThumbnailPanel
 from guides import Assessment, Confidence, assess_collage, assess_grid, assess_unified, boundary_points, suggest, viewport
 from preview import PreviewWorker, Request
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
@@ -459,9 +460,9 @@ class App:
         for key in ('output', 'photo_format'):
             self.vars[key].trace_add('write', self.sync_output)
         self.sync_output()
-        self.root.bind('<Control-n>', lambda e: self.sequence.clear(True) if self.composing else self.new_project())
-        self.root.bind('<Control-s>', lambda e: self.sequence.save() if self.composing else self.single_btn.invoke())
-        self.root.bind('<Control-Shift-Delete>', lambda e: self.sequence.clear() if self.composing else self.clear())
+        self.root.bind('<Control-n>', lambda e: self.extra_panel.clear(True) if self.extra_panel else self.new_project())
+        self.root.bind('<Control-s>', lambda e: self.extra_panel.save() if self.extra_panel else self.single_btn.invoke())
+        self.root.bind('<Control-Shift-Delete>', lambda e: self.extra_panel.clear() if self.extra_panel else self.clear())
         self.tree.bind('<Delete>', lambda e: self.remove() if not e.state & 5 else None)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self.root.bind('<Destroy>', self.on_destroy, add=True)
@@ -516,13 +517,15 @@ class App:
         self.task = tk.StringVar(self.root, 'GIF')
         self.tabs = []
         for key, title in [('GIF', '콜라주 → GIF 생성'), ('개별 사진', '콜라주 → 개별 사진 분할'),
-                           ('묶기', '개별 사진 → GIF 생성')]:
+                           ('묶기', '개별 사진 → GIF 생성'), ('썸네일', '썸네일 만들기')]:
             tab = ttk.Radiobutton(tabs, text=title, style='Toolbutton', value=key,
                                   variable=self.task, command=self.switch_task)
             tab.pack(side='left', fill='x', expand=True, padx=2)
             self.tabs.append(tab)
         self.sequence = SequencePanel(self.root, self.lock_sequence)
         self.sequence.bind('<Destroy>', lambda e: self.sequence.shutdown())
+        self.thumbnails = ThumbnailPanel(self.root, self.lock_sequence, self.open_results)
+        self.thumbnails.bind('<Destroy>', lambda e: self.thumbnails.shutdown())
         outer = self.collage_panel = ttk.Frame(self.root, padding=(16, 8, 16, 10))
         outer.pack(fill='both', expand=True)
         top = ttk.Frame(outer)
@@ -1111,20 +1114,28 @@ class App:
         self.busy = busy
         self.update_controls()
 
+    @property
+    def extra_panel(self):
+        if self.composing:
+            return self.sequence
+        if self.task.get() == '썸네일':
+            return self.thumbnails
+        return None
+
     def switch_task(self):
         self.cancel_timer()
-        if self.composing:
-            self.collage_panel.pack_forget()
-            self.sequence.pack(fill='both', expand=True)
-        else:
-            self.sequence.pause()
-            self.sequence.pack_forget()
-            self.collage_panel.pack(fill='both', expand=True)
+        self.sequence.pause()
+        panel = self.extra_panel or self.collage_panel
+        for other in (self.collage_panel, self.sequence, self.thumbnails):
+            if other is not panel:
+                other.pack_forget()
+        panel.pack(fill='both', expand=True)
+        if panel is self.collage_panel:
             self.vars['output'].set(self.task.get())
 
     def sync_output(self, *_):
         output = self.vars['output'].get()
-        if not self.composing:
+        if not self.extra_panel:
             self.task.set(output)
         photos = output == '개별 사진'
         jpg = photos and self.vars['photo_format'].get() == 'JPG'
@@ -1437,7 +1448,7 @@ class App:
         self.status.configure(text=text)
         self.play_btn.configure(state='normal', text='일시정지' if self.playing else '재생')
         self.cancel_timer()
-        if self.playing and not self.composing and self.vars['output'].get() == 'GIF':
+        if self.playing and not self.extra_panel and self.vars['output'].get() == 'GIF':
             self.timer = self.root.after(duration, self.tick)
 
     def draw_source(self, image, coords):
@@ -1713,12 +1724,13 @@ class App:
                     return
         self.start_batch(recovery_jobs(items, settings, folder))
 
-    def open_results(self):
+    def open_results(self, folder=None):
+        folder = folder or self.folder
         try:
             if sys.platform == 'win32':
-                os.startfile(self.folder)
+                os.startfile(folder)
             else:
-                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(self.folder)])
+                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(folder)])
         except OSError as exc:
             messagebox.showerror('폴더 열기 실패', str(exc))
 
@@ -1828,6 +1840,7 @@ class App:
 
     def poll(self):
         self.sequence.poll()
+        self.thumbnails.poll()
         result = self.worker.take()
         if result is not None:
             try:

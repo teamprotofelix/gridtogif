@@ -195,6 +195,53 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(seq.fixed_size)
         self.assertFalse(seq.limit_input.instate(['disabled']))
 
+    def test_thumbnail_tab_batch_and_isolation(self):
+        app = self.app
+        app.add_files(self.paths)
+        app.sequence.add(self.paths)
+        app.tabs[3].invoke()
+        self.root.geometry('850x610')
+        self.root.update()
+        panel = app.thumbnails
+        self.assertTrue(panel.winfo_ismapped())
+        self.assertFalse(app.collage_panel.winfo_ismapped())
+        self.assertFalse(app.sequence.winfo_ismapped())
+        self.assertTrue(panel.save_btn.instate(['disabled']))
+        with patch('app.filedialog.askdirectory', return_value=str(self.paths[0].parent)):
+            panel.add_folder()
+        with patch('app.filedialog.askopenfilenames', return_value=self.paths):
+            panel.choose()
+        self.assertEqual(panel.paths, self.paths)
+        panel.limit.set('0')
+        self.assertTrue(panel.save_btn.instate(['disabled']))
+        panel.limit.set('20')
+        panel.format.set('JPG')
+        with patch('app.filedialog.askdirectory', return_value=''):
+            panel.save_btn.invoke()
+        self.assertFalse(app.busy)
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            panel.save_btn.invoke()
+            self.assertTrue(all(tab.instate(['disabled']) for tab in app.tabs))
+            self.wait_batch()
+        self.assertIn('성공 2', panel.status['text'])
+        self.assertEqual({p.name for p in self.folder.glob('*.jpg')},
+                         {'같은 이름_thumbnail.jpg', '같은 이름_thumbnail_2.jpg'})
+        for p in self.folder.glob('*.jpg'):
+            with Image.open(p) as result:
+                self.assertEqual(result.size, (20, 20))
+        with patch('app.messagebox.askyesno', return_value=True):
+            panel.clear()
+            self.assertEqual(panel.limit.get(), '20')
+            panel.add(self.paths)
+            panel.clear(True)
+        self.assertEqual(panel.limit.get(), '320')
+        self.assertEqual(panel.format.get(), 'PNG')
+        self.assertFalse(panel.paths)
+        self.assertEqual(app.sequence.paths, self.paths)
+        app.tabs[1].invoke()
+        self.assertEqual(len(app.work.items), 2)
+        self.assertEqual(app.settings().output, 'photos')
+
     def test_task_tabs_hide_irrelevant_settings(self):
         app = self.app
         if not app.options.winfo_manager():
