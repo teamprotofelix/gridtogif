@@ -810,6 +810,25 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(app.playing)
         self.assertEqual(app.index, 8)
 
+    def test_tab_keyboard_wrap_and_busy_lock(self):
+        app = self.app
+        self.root.focus_force()
+        self.root.update()
+        self.root.event_generate('<Control-Key-4>')
+        self.root.update()
+        self.assertTrue(app.thumbnails.winfo_ismapped())
+        app.tabs[3].event_generate('<Right>')
+        self.root.update()
+        self.assertTrue(app.tabs[0].instate(['selected']))
+        app.tabs[0].event_generate('<Left>')
+        self.root.update()
+        self.assertTrue(app.tabs[3].instate(['selected']))
+        app.lock_sequence(True)
+        self.root.event_generate('<Control-Key-2>')
+        self.root.update()
+        self.assertTrue(app.thumbnails.winfo_ismapped())
+        app.lock_sequence(False)
+
     def test_core_actions_at_three_scales(self):
         app = self.app
         app.add_files(self.paths)

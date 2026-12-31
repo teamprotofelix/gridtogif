@@ -13,7 +13,20 @@
 
 ## Windows에서 실행
 
+### Windows x64 실행 패키지
+
+1. GitHub의 **Actions → Windows tests**에서 사용할 커밋의 `portable-check`가 통과했는지 확인하고, 해당 실행의 **Artifacts → GridToGIF-Windows-x64**를 받습니다. GitHub 로그인과 보관 기간 제한이 적용됩니다.
+2. 받은 파일 안에 `GridToGIF-Windows-x64.zip`이 있으면 안쪽 ZIP까지 모두 풉니다. `GridToGIF` 폴더 안의 **GridToGIF.exe**를 실행하세요. 함께 들어 있는 **_internal** 폴더를 같은 위치에 유지합니다.
+3. Python이나 Pillow를 별도로 설치할 필요가 없습니다. 패키지는 서명되지 않았습니다. 출처와 `GridToGIF-Windows-report`의 SHA-256 값을 확인하고, 조직의 실행 정책을 따르세요. PowerShell에서 `Get-FileHash .\GridToGIF-Windows-x64.zip`으로 안쪽 ZIP을 확인할 수 있습니다.
+
+### Python으로 실행
+
 Python 3.10 이상과 Tcl/Tk가 필요합니다. GitHub의 **Code → Download ZIP**으로 받은 파일을 모두 풀고 **start.bat**를 실행하세요. Pillow가 없거나 지원 범위(10 이상 14 미만)를 벗어나면 최초 실행 시 인터넷을 통해 설치합니다.
+
+### 키보드와 작은 창
+
+- **Ctrl+1~4**로 왼쪽부터 원하는 작업 탭을 선택합니다. 탭에 초점이 있을 때 **← / →**로 이동하고 **Tab**으로 작업 영역에 들어갑니다. 저장 중에는 탭 전환이 잠깁니다.
+- 창이 좁거나 배율이 높으면 사진 묶기 설정이 한 열로 정렬됩니다. 콜라주 탭의 설정이 접혀 있으면 **설정 열기**를 누르세요.
 
 ## 썸네일 만들기
 
@@ -369,3 +382,16 @@ python -m unittest -v
 - boxes에는 EXIF 방향 보정 후 왼쪽·위·오른쪽·아래 좌표를 저장 순서대로 적습니다. 오른쪽과 아래는 제외합니다. 단일 사진은 빈 배열입니다.
 - 자동 저장 후보 중 장수와 순서가 맞고 모든 좌표 오차가 2px 이내이면 correct, 그 외에는 wrong입니다. 단일 사진의 자동 저장도 wrong에 포함됩니다. review와 hold는 저장하지 않은 경우입니다. 장수가 다르면 최대 좌표 오차는 null입니다.
 - --verify는 임시 폴더에 두 형식을 실제로 저장합니다. PNG 픽셀과 GIF 프레임의 순서·크기·색상·시간을 다시 읽어 검사합니다. 검증용 GIF의 최대 변은 160px입니다.
+
+
+## Windows 실행 패키지 빌드 및 검사
+
+Windows x64, Python 3.13 x64와 Tcl/Tk가 있는 빌드 환경에서 실행합니다. 빌드 전용 의존성은 앱 실행에 필요하지 않습니다.
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe package_windows.py
+```
+
+결과는 `dist/GridToGIF-Windows-x64.zip`과 같은 이름의 JSON 보고서입니다. 자동 검사는 ZIP을 임시 한글 경로에 풀고 Python과 Tcl/Tk 관련 환경 변수 및 PATH를 정리한 뒤 실행합니다. Tk 배율별로 새 프로세스에서 두 창 크기와 네 작업을 확인합니다. 시작 시간은 실행 요청부터 첫 Tk 화면 갱신까지이며 압축 해제 시간은 제외합니다.
