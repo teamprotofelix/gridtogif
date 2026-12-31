@@ -522,7 +522,7 @@ def _seams(image, box, vertical):
             hits[-1] = (hits[-1][0], i)
         else:
             hits.append((i, i))
-    # Pair the edges of a light/dark separator. A single hard cut has
+    # Pair both edges of a separator. A single hard cut has
     # zero width. With antialiasing discard only the transition pixels.
     luminance = profile(strip.convert('L'))
     cuts = []
@@ -534,11 +534,70 @@ def _seams(image, box, vertical):
         right += start
         if cuts and left-cuts[-1][1] <= min(32, margin//2):
             band = luminance[cuts[-1][1]-start:left-start]
-            if band and (min(band) > 215 or max(band) < 40):
+            # A coloured gutter can have the same mean as a textured tile.
+            # Check the full sampled band for low variation on all channels.
+            if band and (min(band) > 215 or max(band) < 40 or (
+                    len(band) >= 2 and max(ImageStat.Stat(strip.crop(
+                        (0, cuts[-1][1]-start, strip.width, left-start))).stddev) <= 15)):
                 cuts[-1] = (cuts[-1][0], right)
                 continue
         cuts.append((left, right))
+    # JPEG may hide one edge of a narrow gutter against a similar colour.
+    # Extend only a single cut bounded by textured content on both sides.
+    if len(cuts) <= 11:
+        for i, (a, b) in enumerate(cuts):
+            if a != b:
+                continue
+            low = cuts[i-1][1] if i else start
+            high = cuts[i+1][0] if i+1 < len(cuts) else start+length
+            if min(a-low, high-a) >= 24:
+                left, right = _flat_band(strip, a-start)
+                cuts[i] = (start+left, start+right)
     return tuple(cuts)
+
+
+def _flat_band(strip, cut):
+    def spread(a, b):
+        return max(ImageStat.Stat(strip.crop((0, a, strip.width, b))).stddev)
+
+    left = right = cut
+    while cut-left < 12 and spread(left-1, left) <= 15:
+        left -= 1
+    while right-cut < 12 and spread(right, right+1) <= 15:
+        right += 1
+    if (2 <= right-left < 12 and spread(left, right) <= 16 and
+            min(spread(left-3, left), spread(right, right+3)) >= 24):
+        return left, right
+    return cut, cut
+
+
+def _white_frame(image, xs, ys):
+    """Recover narrow white margins lost to JPEG noise in the mask pass."""
+    w, h = image.size
+    if min(w, h) < 96:
+        return xs, ys
+    for spans, vertical in ((xs, True), (ys, False)):
+        a, b = spans[0][1], spans[1][0]
+        # Ignore boundary pixels blended into the neighbouring photos.
+        if b-a >= 5:
+            a, b = a+2, b-2
+        box = (a, 0, b, h) if vertical else (0, a, w, b)
+        if b <= a or min(image.resize((1, 1), Image.Resampling.BOX, box=box).getpixel((0, 0))[:3]) < 230:
+            return xs, ys
+    limit = min(32, min(w, h)//16)
+    widths = []
+    for box, size in [((0, 0, limit, h), (limit, 1)), ((w-limit, 0, w, h), (limit, 1)),
+                      ((0, 0, w, limit), (1, limit)), ((0, h-limit, w, h), (1, limit))]:
+        profile = image.resize(size, Image.Resampling.BOX, box=box).convert('L').tobytes()
+        if len(widths) % 2:
+            profile = profile[::-1]
+        width = next((i for i, value in enumerate(profile) if value < 235), limit)
+        if not 0 < width < limit or profile[width] > 215:
+            return xs, ys
+        widths.append(width)
+    left, right, top, bottom = widths
+    return (((left, xs[0][1]), *xs[1:-1], (xs[-1][0], w-right)),
+            ((top, ys[0][1]), *ys[1:-1], (ys[-1][0], h-bottom)))
 
 
 def _scene_layout(image):
@@ -560,6 +619,7 @@ def _scene_layout(image):
         return None
     boxes = []
     if len(xs) > 1 and len(ys) > 1:
+        xs, ys = _white_frame(image, xs, ys)
         boxes = [(x, y, r, b) for y, b in ys for x, r in xs]
     elif len(xs) > 1:
         for x, r in xs:
@@ -585,7 +645,7 @@ def _scene_layout(image):
     return Assessment(Confidence.HIGH, '두 방향의 선명한 사진 경계를 찾았습니다.', grid)
 
 
-def assess_unified(image):
+def _unified_candidate(image):
     """Prefer validated dividers. Never upgrade a tentative regular grid."""
     grid = assess_grid(image)
     if grid.broken_divider or grid.confidence is not Confidence.HOLD:
@@ -627,3 +687,51 @@ def assess_unified(image):
         return Assessment(Confidence.HIGH, '사진 경계와 여백 위치가 일치합니다.',
                           MeasuredGrid(image.size, tuple(xs), tuple(ys)))
     return scene or grid
+
+
+def _continuous_cross(image, grid):
+    """A dark window frame can divide one continuous view into four panes."""
+    if min(image.size) < 96:
+        return False
+    if isinstance(grid, MeasuredGrid):
+        xs, ys = grid.xs, grid.ys
+    else:
+        xs = sorted(set((l, r) for l, t, r, b in grid.boxes))
+        ys = sorted(set((t, b) for l, t, r, b in grid.boxes))
+    if len(xs) != 2 or len(ys) != 2:
+        return False
+
+    def profile(start, end, vertical):
+        w, h = image.size
+        box = (start, 0, end, h) if vertical else (0, start, w, end)
+        size = (1, 16) if vertical else (16, 1)
+        return image.resize(size, Image.Resampling.BOX, box=box).convert('RGB')
+
+    dark = False
+    aligned_total = control_total = 0
+    for axis, vertical in ((xs, True), (ys, False)):
+        a, b = axis[0][1], axis[1][0]
+        if min(a-axis[0][0], axis[1][1]-b) < 16 or b-a > 20:
+            return False
+        if b-a >= 2:
+            bar = profile(a, b, vertical)
+            dark |= max(bar.getextrema()[i][1] for i in range(3)) < 80
+        # JPEG can leave just one edge detectable on the other axis.
+        pad = 2 if a != b else 8
+        left = profile(a-pad-6, a-pad, vertical)
+        right = profile(b+pad, b+pad+6, vertical)
+        if max(ImageStat.Stat(left).stddev) < 12:
+            continue
+        # Compare matching strips with the same strips spatially misaligned.
+        shifted = ImageChops.offset(right, 0, 5) if vertical else ImageChops.offset(right, 5, 0)
+        aligned_total += sum(ImageStat.Stat(ImageChops.difference(left, right)).mean)
+        control_total += sum(ImageStat.Stat(ImageChops.difference(left, shifted)).mean)
+    return dark and aligned_total < .75 * control_total
+
+
+def assess_unified(image):
+    result = _unified_candidate(image)
+    if result.confidence is Confidence.HIGH and _continuous_cross(image, result.grid):
+        return Assessment(Confidence.REVIEW,
+                          '창틀처럼 선 양쪽의 장면이 이어집니다. 4개 영역을 확인하세요.', result.grid)
+    return result
