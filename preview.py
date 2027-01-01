@@ -10,6 +10,10 @@ from guides import Confidence
 from gif_grid import Layout, load_image, make_frame, output_size
 
 
+class ReviewChanged(ValueError):
+    """The approved geometry belongs to a different image."""
+
+
 @dataclass(frozen=True)
 class Request:
     path: Path
@@ -19,6 +23,7 @@ class Request:
 
     automatic: bool = False
     collage: bool | None = None
+    review_digest: bytes | None = None
 
     def visual_key(self):
         return replace(self, settings=replace(self.settings, duration=200, infinite=True))
@@ -82,7 +87,15 @@ class PreviewCache:
             self.frames.clear()
         hint = warning = ''
         digest = None
-        if request.automatic:
+        if request.review_digest is not None:
+            if self.digest is None:
+                self.digest = pixel_digest(self.original)
+            if self.digest != request.review_digest:
+                raise ReviewChanged('검토 후 원본이 변경됐습니다. 이 파일만 조정에서 다시 확인하세요.')
+            if request.automatic:
+                hint = '검토 완료 미리보기 · 자동 저장 시 재인식'
+                digest = self.digest
+        elif request.automatic:
             if request.collage not in self.assessments:
                 self.assessments[request.collage] = analyze(self.original, request.collage)
             result = self.assessments[request.collage]
@@ -175,6 +188,8 @@ class PreviewWorker:
                 self.pending = None
             try:
                 result = (cache.compute(request), None)
+            except ReviewChanged as exc:
+                result = (None, ReviewChanged(str(exc)))
             except Exception as exc:
                 result = (None, str(exc) or type(exc).__name__)
             with self.condition:

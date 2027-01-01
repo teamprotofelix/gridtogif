@@ -1810,11 +1810,21 @@ class WorkspaceTests(unittest.TestCase):
             self.wait_batch()
 
         def compare(dialog):
+            self.assertEqual(dialog.zoom, 3)
+            self.assertIn('후보 A', dialog.note['text'])
+            self.assertTrue(dialog.canvas.find_withtag('difference'))
+            dialog.diff_btn.invoke()
+            self.assertEqual(dialog.zoom, 1)
+            dialog.diff_btn.invoke()
+            dialog.move_point(1)
+            origin = dialog.origin
             for expected in (boxes, pair.boxes, boxes):
                 dialog.update_idletasks()
                 self.assertTrue(dialog.compare_btn.winfo_ismapped(), (dialog.assessment, dialog.compare_btn.winfo_manager()))
                 dialog.compare_btn.invoke()
                 self.assertEqual(dialog.draft()[1].boxes, expected)
+                self.assertEqual(dialog.origin, origin)
+                self.assertIn('후보 B' if expected == boxes else '후보 A', dialog.note['text'])
             dialog.ok()
 
         with patch('app.assess_unified', return_value=conflict), patch(
@@ -1822,6 +1832,10 @@ class WorkspaceTests(unittest.TestCase):
             self.inspect_pending(compare)
             approve.assert_called_once()
         self.assertEqual(self.app.work.items[self.app.current].override.measured.boxes, boxes)
+        for output in ('GIF', '개별 사진'):
+            self.app.vars['output'].set(output)
+            self.wait_preview()
+            self.assertEqual(self.app.layout.boxes, boxes)
 
     def test_single_collage_review_uses_fresh_source_and_original_mode(self):
         from guides import Confidence
@@ -2052,3 +2066,159 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(second.override)
         self.assertEqual(last.override, records[-1].override)
         self.assertEqual(last.review_digest, records[-1].review_digest)
+
+    def test_series_skips_once_applies_next_and_preserves_checks(self):
+        from app import GridDialog
+        from test_confidence import broken_sheet
+        app = self.app
+        broken_sheet(4).save(self.paths[1])
+        app.add_files(self.paths)
+        self.wait_preview()
+        with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+            app.save_btn.invoke()
+            self.wait_batch()
+        first, second = app.work.items.values()
+        self.assertEqual(app.work.pending_reviews, [first.id, second.id])
+        first.checked = False
+        visited = []
+        errors = []
+        deadline = time.monotonic() + 10
+
+        def step():
+            dialog = next((w for w in self.root.winfo_children() if isinstance(w, GridDialog)), None)
+            try:
+                self.assertLess(time.monotonic(), deadline)
+                if dialog is None or dialog.analysis_job is not None:
+                    self.root.after(30, step)
+                    return
+                visited.append(dialog.item.id)
+                self.assertEqual(dialog.sequence, (len(visited), 2))
+                if len(visited) == 1:
+                    self.assertFalse(dialog.validate())
+                    dialog.skip_btn.invoke()
+                    self.root.after(30, step)
+                else:
+                    dialog.apply_btn.invoke()
+                    self.assertFalse(dialog.winfo_exists())
+            except Exception as exc:
+                errors.append(exc)
+                if dialog and dialog.winfo_exists():
+                    dialog.cancel()
+
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.root.after(50, step)
+            app.series_btn.invoke()
+        if errors:
+            raise errors[0]
+        self.assertEqual(visited, [first.id, second.id])
+        self.assertEqual(app.work.pending_reviews, [first.id])
+        self.assertIsNone(first.override)
+        self.assertIsNotNone(second.review_digest)
+        self.assertEqual(app.work.checked, [second])
+        self.assertFalse(list(self.folder.rglob('*.gif')))
+        self.assertIn('건너뜀 1', app.notice['text'])
+
+    def test_series_cancel_stops_at_selected_pending_file(self):
+        app = self.app
+        app.add_files(self.paths)
+        self.wait_preview()
+        first, second = app.work.items.values()
+        first.state = second.state = '보류'
+        app.update_controls()
+        app.next_review()
+        with patch('app.GridDialog') as dialog:
+            dialog.return_value.result = None
+            dialog.return_value.restore = False
+            app.series_btn.invoke()
+        dialog.assert_called_once()
+        self.assertIs(dialog.call_args.args[1], second)
+        self.assertEqual(app.work.pending_reviews, [first.id, second.id])
+
+    def test_source_change_while_reviewing_cannot_be_approved(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        broken_sheet(4).save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        app.single_btn.invoke()
+        self.wait_batch()
+        item = app.work.items[app.current]
+
+        def change(dialog):
+            Image.new('RGB', (95, 63), 'blue').save(item.path)
+            self.assertFalse(dialog.validate())
+            self.assertIsNone(dialog.result)
+
+        with patch('app.messagebox.askyesno', return_value=True), patch('app.messagebox.showwarning') as warn:
+            self.inspect_pending(change)
+            warn.assert_called_once()
+        self.assertIsNone(item.override)
+        self.assertEqual(app.work.pending_reviews, [item.id])
+
+    def test_changed_approved_preview_returns_to_pending(self):
+        from test_confidence import broken_sheet
+        app = self.app
+        broken_sheet(4).save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        app.single_btn.invoke()
+        self.wait_batch()
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.inspect_pending(lambda dialog: dialog.ok())
+        self.wait_preview()
+        item = app.work.items[app.current]
+        deadline = time.monotonic()+5
+        while '검토 완료' not in app.preview_hint and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.01)
+        self.assertIn('검토 완료', app.preview_hint)
+        Image.new('RGB', (122, 90), 'red').save(item.path)
+        app.refresh()
+        deadline = time.monotonic()+5
+        while item.state == '대기' and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.01)
+        self.assertEqual(item.state, '확인 필요')
+        self.assertIsNotNone(item.job)
+        self.assertFalse(app.reviewed_btn.winfo_ismapped())
+        self.assertIn('검토 후 원본', item.auto_note)
+
+    def test_approved_preview_matches_both_reviewed_exports(self):
+        from batch import pixel_digest
+        from gif_grid import Collage, load_image
+        from worklist import GridOverride
+        app = self.app
+        boxes = ((0, 0, 45, 80), (49, 0, 120, 37), (49, 42, 120, 80))
+        image = Image.new('RGB', (120, 80), 'white')
+        for box, color in zip(boxes, ('red', 'blue', 'green')):
+            image.paste(color, box)
+        image.save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        item = app.work.items[app.current]
+        item.override = GridOverride(0, 0, measured=Collage(image.size, boxes))
+        item.review_digest = pixel_digest(image.convert('RGBA'))
+        for output in ('GIF', '개별 사진'):
+            item.state = '대기'
+            app.vars['output'].set(output)
+            app.preview_selected()
+            self.wait_preview()
+            self.assertEqual(app.layout.boxes, boxes)
+            self.assertEqual(app.request.settings.output, 'gif' if output == 'GIF' else 'photos')
+            with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+                app.reviewed_btn.invoke()
+                self.wait_batch()
+            self.assertEqual(item.state, '완료')
+            if output == 'GIF':
+                with Image.open(item.result) as gif:
+                    self.assertEqual(gif.n_frames, 3)
+                    for i, box in enumerate(boxes):
+                        gif.seek(i)
+                        self.assertEqual(gif.convert('RGB').getpixel((gif.width//2, gif.height//2)),
+                                         image.getpixel(box[:2]))
+            else:
+                self.assertEqual(len(item.photo_paths), 3)
+                for path, box in zip(item.photo_paths, boxes):
+                    with load_image(path) as tile:
+                        self.assertEqual(tile.size, image.crop(box).size)
+                        self.assertEqual(tile.convert('RGB').tobytes(), image.crop(box).tobytes())
