@@ -27,6 +27,7 @@ def build():
                         str(Path('windows_entry.py').resolve())], check=True)
         bundle = staging/'dist'/NAME
         shutil.copy('README.md', bundle)
+        shutil.copy('QUICKSTART-ko.txt', bundle)
         licenses = bundle/'licenses'
         licenses.mkdir()
         shutil.copy(Path(sys.base_prefix)/'LICENSE.txt', licenses/'Python.txt')
@@ -41,16 +42,23 @@ def build():
                     shutil.copy(dist.locate_file(file), target)
         ARCHIVE.parent.mkdir(exist_ok=True)
         shutil.make_archive(str(ARCHIVE.with_suffix('')), 'zip', bundle.parent, NAME)
+        digest = sha256(ARCHIVE.read_bytes()).hexdigest()
+        ARCHIVE.with_suffix('.sha256').write_text(f'{digest}  {ARCHIVE.name}\n', encoding='ascii')
 
 
 def verify():
     result = dict(archive_bytes=ARCHIVE.stat().st_size, sha256=sha256(ARCHIVE.read_bytes()).hexdigest())
+    expected = ARCHIVE.with_suffix('.sha256').read_text(encoding='ascii').split()
+    if expected != [result['sha256'], ARCHIVE.name]:
+        raise RuntimeError('Archive SHA-256 mismatch')
     with TemporaryDirectory(prefix='새 환경 ') as tmp:
         base = Path(tmp)
         with ZipFile(ARCHIVE) as archive:
             result['installed_bytes'] = sum(item.file_size for item in archive.infolist())
             archive.extractall(base)
         exe = base/NAME/'GridToGIF.exe'
+        if not (exe.parent/'QUICKSTART-ko.txt').is_file():
+            raise RuntimeError('Missing quick start guide')
         windows = Path(os.environ['SystemRoot'])
         env = {k: v for k, v in os.environ.items()
                if not k.upper().startswith(('PYTHON', 'TCL_', 'TK_', 'VIRTUAL_ENV'))}
@@ -65,7 +73,9 @@ def verify():
                 error = work/'check-error.txt'
                 raise RuntimeError(error.read_text(encoding='utf-8') if error.exists() else proc.returncode)
             check = json.loads((work/'check.json').read_text(encoding='utf-8'))
-            if check['scale'] != scale or check['tabs'] != 4 or check['outputs'] != 7:
+            if (check['scale'] != scale or check['tabs'] != 4 or check['outputs'] != 7
+                    or check['frame_ms'] != 200 or not all(check[k] for k in
+                    ('recovery', 'pixels', 'tk_scale_switch'))):
                 raise RuntimeError(check)
             check['ready_ms'] = round((check.pop('ready')-start)*1000)
             result[str(scale)] = check

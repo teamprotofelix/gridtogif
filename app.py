@@ -635,6 +635,7 @@ class App:
             tab.bind('<Left>', lambda event, i=index: self.select_tab(i-1))
             tab.bind('<Right>', lambda event, i=index: self.select_tab((i+1) % len(self.tabs)))
             self.tabs.append(tab)
+        self.tab_titles = tuple(tab['text'] for tab in self.tabs)
         self.record_btn = ttk.Menubutton(tabs, text='작업 복구', width=-1)
         menu = tk.Menu(self.record_btn, tearoff=False)
         menu.add_command(label='현재 작업 기록…', command=self.checkpoint)
@@ -854,6 +855,9 @@ class App:
         if compact == self.compact:
             return
         self.compact = compact
+        titles = ('콜라주 → GIF', '콜라주 분할', '사진 → GIF', '썸네일') if compact else self.tab_titles
+        for tab, title in zip(self.tabs, titles):
+            tab.configure(text=title)
         self.sync_output()
         self.mode.set('재생' if compact else '나란히')
         self.show_mode()
