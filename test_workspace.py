@@ -837,7 +837,7 @@ class WorkspaceTests(unittest.TestCase):
             self.root.geometry('850x610' if percent > 100 else '1120x760')
             self.root.update()
             for button in [*app.actions, app.options_btn, app.preset_btn, app.adjust_btn, *app.mode_buttons,
-                           app.single_btn, app.save_btn, app.play_btn, *app.tabs,
+                           app.single_btn, app.save_btn, app.play_btn, app.record_btn, *app.tabs,
                            app.detection_combo]:
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
@@ -954,6 +954,125 @@ class WorkspaceTests(unittest.TestCase):
             self.root.update()
             time.sleep(.01)
         self.assertFalse(self.app.busy)
+
+    def test_snapshot_restore_all_tabs_and_resume_same_name(self):
+        from batch import snapshot
+        from thumbnails import Thumbnail, Result
+        from worklist import GridOverride
+        import recovery
+        app = self.app
+        app.add_files(self.paths)
+        app.split_mode.set('수동 설정')
+        app.vars['duration'].set('350')
+        first, second = app.work.items.values()
+        second.override = GridOverride(1, 0, 2, 2)
+        second.checked = False
+        second.job, = snapshot([second], app.settings(), self.folder)
+        second.state = '미처리'
+        app.start_batch(snapshot([first], app.settings(), self.folder))
+        self.wait_batch()
+        saved = first.result, first.result.read_bytes(), first.result.stat().st_mtime_ns
+        app.sequence.add(self.paths[::-1] + self.paths[:1])
+        app.sequence.fixed_size = (16, 20)
+        app.thumbnails.add(self.paths)
+        app.thumbnails.batch_settings = Thumbnail(18)
+        app.thumbnails.results[self.paths[0]] = Result('미처리', self.folder)
+        app.select_tab(3)
+        self.assertFalse(app.record_path.exists())
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.assertTrue(app.checkpoint())
+            app.thumbnails.clear()
+            app.sequence.clear()
+            app.select_tab(0)
+            app.clear(reset=True)
+            app.restore_workspace()
+        self.assertEqual(app.task.get(), '썸네일')
+        self.assertEqual(app.thumbnails.paths, self.paths)
+        self.assertEqual(app.sequence.paths, self.paths[::-1] + self.paths[:1])
+        self.assertEqual(app.sequence.fixed_size, (16, 20))
+        self.assertEqual(app.thumbnails.batch_settings.limit, 18)
+        app.thumbnails.resume_btn.invoke()
+        self.wait_batch()
+        self.assertEqual(app.thumbnails.results[self.paths[0]].state, '완료')
+        app.select_tab(0)
+        self.assertEqual(app.split_mode.get(), '수동 설정')
+        self.assertEqual(app.vars['duration'].get(), '350')
+        a, b = app.work.items.values()
+        self.assertFalse(b.checked)
+        self.assertEqual(b.override, second.override)
+        self.assertEqual([a.state, b.state], ['완료', '미처리'])
+        app.resume_btn.invoke()
+        self.wait_batch()
+        self.assertEqual(b.state, '완료')
+        self.assertEqual(len(list(self.folder.glob('*.gif'))), 2)
+        self.assertEqual(saved, (a.result, a.result.read_bytes(), a.result.stat().st_mtime_ns))
+        self.assertEqual([i.state for i in recovery.load(app.record_path).work.items.values()], ['완료']*2)
+        with patch('app.messagebox.askyesno', return_value=True):
+            app.delete_workspace()
+        self.assertFalse(app.record_path.exists())
+        self.assertFalse(app.recording.get())
+        self.assertTrue(a.result.exists() and b.result.exists())
+
+    def test_snapshot_changed_source_missing_photo_and_review(self):
+        import recovery
+        from batch import snapshot, pixel_digest
+        from gif_grid import Collage, load_image
+        from worklist import GridOverride
+        app = self.app
+        app.add_files(self.paths)
+        a, b = app.work.items.values()
+        a.override = GridOverride(0, 0, measured=Collage((30, 30), ((0, 0, 20, 30), (20, 0, 30, 30))))
+        with load_image(a.path) as pixels:
+            a.review_digest = pixel_digest(pixels)
+        app.select_tab(1)
+        app.start_batch(snapshot([b], app.settings(), self.folder))
+        self.wait_batch()
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.assertTrue(app.checkpoint())
+        old, photos = recovery.load(app.record_path).work.items.values()
+        self.assertEqual(old.override, a.override)
+        self.assertEqual(old.review_digest, a.review_digest)
+        self.assertEqual(photos.photo_paths, b.photo_paths)
+        photos.photo_paths[1].unlink()
+        Image.new('RGB', (32, 20)).save(a.path)
+        changed, partial = recovery.load(app.record_path).work.items.values()
+        self.assertEqual([changed.state, partial.state], ['확인 필요']*2)
+        self.assertFalse(changed.checked or partial.checked or changed.review_digest or changed.override)
+        self.assertFalse(partial.photo_paths)
+        self.assertTrue(photos.photo_paths[0].exists())
+
+    def test_snapshot_does_not_replace_live_or_disk_state_on_error(self):
+        import recovery
+        from batch import snapshot
+        app = self.app
+        app.add_files(self.paths)
+        a, b = app.work.items.values()
+        a.job, b.job = snapshot([a, b], app.settings(), self.folder, automatic=True, collage=None)
+        a.state, b.state = '보류', '실패'
+        app.last_pending[a.id] = a.job
+        b.error = '쓰기 실패'
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.assertTrue(app.checkpoint())
+        original = app.record_path.read_bytes()
+        doc = recovery.load(app.record_path)
+        held, failed = doc.work.items.values()
+        self.assertIs(doc.pending[held.id], held.job)
+        self.assertEqual(failed.error, b.error)
+        self.assertIsNone(held.job.collage)
+        with patch('app.messagebox.showerror') as error, patch('recovery.os.fsync', side_effect=OSError(28, 'full')):
+            self.assertFalse(app.checkpoint(automatic=True))
+            error.assert_called_once()
+        self.assertEqual(app.record_path.read_bytes(), original)
+        self.assertFalse(list(self.folder.glob('*.tmp')))
+        with patch('app.messagebox.askyesno', return_value=False):
+            app.restore_workspace()
+        self.assertIs(app.work.items[a.id], a)
+        app.recording.set(False)
+        app.record_path.write_bytes(original[:100])
+        with patch('app.messagebox.showerror') as error:
+            app.restore_workspace()
+            error.assert_called_once()
+        self.assertIs(app.work.items[b.id], b)
 
     def test_batch_stop_locks_list_and_resume_uses_snapshot(self):
         from threading import Event

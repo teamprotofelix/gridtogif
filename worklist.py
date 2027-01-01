@@ -1,10 +1,18 @@
-"""Ordered, session-only export items independent of Tk."""
+"""Ordered export items independent of Tk."""
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
 from batch import Job
 from gif_grid import Collage, MeasuredGrid
+
+
+def file_stamp(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
 
 
 def folder_images(folder):
@@ -49,6 +57,7 @@ class Item:
     size: str = '—'
     override: GridOverride | None = None
     review_digest: bytes | None = None
+    stamp: tuple | None = None
 
     def effective(self, common):
         if self.override is None:
@@ -86,7 +95,7 @@ class WorkList:
             if path in known:
                 duplicates += 1
                 continue
-            item = Item(path)
+            item = Item(path, stamp=file_stamp(path))
             self.items[item.id] = item
             known.add(path)
             added += 1

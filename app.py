@@ -18,7 +18,8 @@ from guides import (Assessment, Confidence, assess_collage, assess_grid, assess_
 from preview import PreviewWorker, Request, ReviewChanged, source_identity
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
                    recovery_jobs, review_note, run_jobs, snapshot, targets)
-from worklist import GridOverride, WorkList, folder_images
+import recovery
+from worklist import file_stamp, GridOverride, WorkList, folder_images
 from review_files import SUFFIX, match_reviews, save_reviews
 from presets import Preset, load_presets, preset_path, save_preset, validate_name
 
@@ -518,6 +519,8 @@ class GridDialog(simpledialog.Dialog):
 class App:
     def __init__(self, root, config_path=None):
         self.config_path = config_path or preset_path()
+        self.record_path = Path(self.config_path).with_name('workspace.json')
+        self.recording = tk.BooleanVar(root, False)
         self.root = root
         root.title('Grid to GIF | 이미지 분할 · GIF 제작')
         root.geometry('1120x760')
@@ -629,6 +632,16 @@ class App:
             tab.bind('<Left>', lambda event, i=index: self.select_tab(i-1))
             tab.bind('<Right>', lambda event, i=index: self.select_tab((i+1) % len(self.tabs)))
             self.tabs.append(tab)
+        self.record_btn = ttk.Menubutton(tabs, text='작업 복구', width=-1)
+        menu = tk.Menu(self.record_btn, tearoff=False)
+        menu.add_command(label='현재 작업 기록…', command=self.checkpoint)
+        menu.add_command(label='이전 작업 불러오기…', command=self.restore_workspace)
+        menu.add_checkbutton(label='이번 실행 중 기록 갱신', variable=self.recording,
+                             command=self.toggle_recording)
+        menu.add_separator()
+        menu.add_command(label='작업 기록 삭제…', command=self.delete_workspace)
+        self.record_btn.configure(menu=menu)
+        self.record_btn.pack(side='right', padx=2)
         self.sequence = SequencePanel(self.root, self.lock_sequence)
         self.sequence.bind('<Destroy>', lambda e: self.sequence.shutdown())
         self.thumbnails = ThumbnailPanel(self.root, self.lock_sequence, self.open_results)
@@ -878,6 +891,98 @@ class App:
             self.index = (self.index + delta) % len(self.preview_frames)
             self.show_frame()
 
+    def toggle_recording(self):
+        if self.recording.get():
+            self.recording.set(False)
+            self.checkpoint()
+
+    def checkpoint(self, automatic=False):
+        if self.busy or (automatic and not self.recording.get()):
+            return True
+        if not (self.work.items or self.sequence.paths or self.thumbnails.paths):
+            if not automatic:
+                messagebox.showinfo('작업 기록', '이미지를 먼저 추가하세요.', parent=self.root)
+            return True
+        if not automatic and not messagebox.askyesno(
+                '현재 작업 기록', '네 탭의 경로, 설정, 보정과 진행 상태를 이 컴퓨터에 저장할까요?\n'
+                '기존 기록 한 개를 교체합니다. 이번 실행에서 일괄 저장 종료·중지 및 앱 종료 시 갱신합니다.\n'
+                f'{self.record_path}', parent=self.root):
+            return False
+        try:
+            recovery.save(self.record_path, recovery.capture(self))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('작업 기록 실패', f'이전 기록은 유지됩니다.\n{exc}', parent=self.root)
+            return False
+        self.recording.set(True)
+        return True
+
+    def restore_workspace(self):
+        if self.busy:
+            return
+        try:
+            saved = recovery.load(self.record_path)
+        except FileNotFoundError:
+            messagebox.showinfo('작업 복구', '저장된 작업 기록이 없습니다.', parent=self.root)
+            return
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('작업 복구 실패', str(exc), parent=self.root)
+            return
+        if not messagebox.askyesno('이전 작업 복구 · 이번 실행에서 기록 갱신', saved.summary(), parent=self.root):
+            return
+        doc = saved.data
+        self.work, self.last_pending = saved.work, saved.pending
+        self.previous_checks = self.request = self.single_item = None
+        self.folder = doc['folder']
+        self.current = None
+        for name, value in doc['controls'].items():
+            self.vars[name].set(value)
+        for name, value in doc['flags'].items():
+            getattr(self, name).set(value)
+        self.split_mode.set(doc['split'])
+        self.detection.set(doc['detection'])
+        self.task.set(doc['task'])
+        self.switch_task()
+        self.bar.configure(value=0)
+        self.frame_status.configure(text='')
+        self.summary.configure(text='작업 복구 · 목록과 저장 대상을 확인하세요.')
+        if self.work.items:
+            self.show_progress_panel()
+        selected = next((i.id for i in self.work.items.values() if i.path == doc['current']), None)
+        self.update_list(selected)
+        seq, settings = self.sequence, saved.sequence
+        seq.history.clear()
+        seq.paths = list(settings.paths)
+        seq.index = 0
+        seq.fixed_size = settings.fixed_size
+        seq.pinned.set(bool(settings.fixed_size))
+        seq.duration.set(str(settings.duration))
+        seq.limit.set(str(settings.max_side))
+        seq.bg.set('흰색' if settings.background == 'white' else '검정색')
+        seq.repeat.set('무한 반복' if settings.infinite else '한 번만')
+        seq.rebuild()
+        thumb = self.thumbnails
+        thumb.limit.set(str(saved.thumbnail.limit))
+        thumb.format.set(saved.thumbnail.format)
+        thumb.paths, thumb.results = saved.thumb_paths, saved.results
+        thumb.stamps = {p: file_stamp(p) for p in thumb.paths}
+        thumb.folder, thumb.batch_settings = doc['thumb_folder'], saved.batch
+        thumb.folder_btn.pack_forget()
+        if thumb.folder:
+            thumb.folder_btn.pack(side='right', before=thumb.save_btn, padx=6)
+        thumb.rebuild()
+        self.recording.set(True)
+
+    def delete_workspace(self):
+        if self.busy or not messagebox.askyesno(
+                '작업 기록 삭제', '로컬 기록을 삭제하고 갱신을 끌까요? 화면 목록, 원본과 결과는 유지됩니다.',
+                parent=self.root):
+            return
+        self.recording.set(False)
+        try:
+            self.record_path.unlink(missing_ok=True)
+        except OSError as exc:
+            messagebox.showerror('작업 기록 삭제 실패', str(exc), parent=self.root)
+
     def load_preset_menu(self):
         self.preset_menu.delete(0, 'end')
         self.preset_menu.add_command(label='현재 설정 저장…', command=self.save_current)
@@ -1074,6 +1179,7 @@ class App:
         if sequence and dialog.skipped is True:
             return 'skip'
         if dialog.restore or dialog.result is not None:
+            item.stamp = file_stamp(item.path)
             item.override = None if dialog.restore else dialog.result
             if dialog.restore:
                 item.review_digest = None
@@ -1250,6 +1356,8 @@ class App:
     def lock_sequence(self, busy):
         self.busy = busy
         self.update_controls()
+        if not busy and self.task.get() == '썸네일':
+            self.checkpoint(automatic=True)
 
     @property
     def extra_panel(self):
@@ -1365,7 +1473,7 @@ class App:
 
     def update_controls(self):
         self.update_followup()
-        for tab in self.tabs:
+        for tab in [*self.tabs, self.record_btn]:
             tab.state(["disabled" if self.busy else "!disabled"])
         pending = len(self.work.pending_reviews)
         if pending:
@@ -1741,6 +1849,7 @@ class App:
             return
         self.busy = True
         self.update_controls()
+        item.stamp = file_stamp(item.path)
         self.summary.configure(text=f'자동 분석 중 · {job.path.name}')
         self.frame_status.configure(text='')
         self.bar.configure(maximum=1, value=0)
@@ -1834,6 +1943,7 @@ class App:
             return
         if overwrite and not messagebox.askyesno('덮어쓰기 확인', f'{dest}\n기존 파일을 교체할까요?'):
             return
+        item.stamp = file_stamp(item.path)
         self.single_item = item
         item.photo_paths = ()
         self.single_item.auto_note = ''
@@ -1934,11 +2044,22 @@ class App:
                 folder = self.choose_folder(items)
                 if not folder:
                     return
+        if mode == 'resume':
+            for item in items:
+                if item.stamp is None or file_stamp(item.path) != item.stamp:
+                    item.state, item.checked = '확인 필요', False
+                    item.auto_note = recovery.CHANGED
+                    item.override = item.review_digest = item.job = None
+                    self.render(item)
+            items = targets(items, mode)
+            self.update_controls()
         self.start_batch(recovery_jobs(items, settings, folder))
 
     def open_results(self, folder=None):
         folder = folder or self.folder
         try:
+            if not folder or not Path(folder).is_dir():
+                raise NotADirectoryError(f'결과 폴더를 찾을 수 없습니다. {folder}')
             if sys.platform == 'win32':
                 os.startfile(folder)
             else:
@@ -1974,6 +2095,7 @@ class App:
             button.pack_forget()
         for job in jobs:
             item = self.work.items[job.id]
+            item.stamp = file_stamp(item.path)
             item.auto_note = ''
             apply_update(item, Update(job, '대기'))
             self.render(item)
@@ -2048,6 +2170,7 @@ class App:
         if self.current in self.batch_ids and self.work.items[self.current].state == '완료':
             # A repaired source may have replaced a file that failed to preview.
             self.preview_selected()
+        self.checkpoint(automatic=True)
         if failure:
             messagebox.showerror('저장 작업 중단', f'처리 결과를 확인한 후 다시 시도하세요.\n{failure}')
 
@@ -2111,6 +2234,9 @@ class App:
     def close(self):
         if self.busy:
             messagebox.showinfo('저장 중','저장이 끝난 뒤 종료해 주세요.'); return
+        if not self.checkpoint(automatic=True) and not messagebox.askyesno(
+                '종료 확인', '최근 변경 사항을 기록하지 않고 종료할까요?', parent=self.root):
+            return
         self.cancel_timer()
         if self.refresh_job is not None:
             self.root.after_cancel(self.refresh_job)

@@ -1,6 +1,5 @@
 """Independent thumbnail workspace. All Tk updates run on the main thread."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event
@@ -8,15 +7,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
-from thumbnails import Thumbnail, export_thumbnails, folder_sources
-
-
-@dataclass(frozen=True)
-class Result:
-    state: str
-    folder: Path
-    output: Path | None = None
-    note: str = ''
+from worklist import file_stamp
+from recovery import CHANGED
+from thumbnails import Result, Thumbnail, export_thumbnails, folder_sources
 
 
 class ThumbnailPanel(ttk.Frame):
@@ -26,6 +19,7 @@ class ThumbnailPanel(ttk.Frame):
 
         self.paths = []
         self.results = {}
+        self.stamps = {}
         self.batch_settings = None
         self.active = ()
         self.folder = self.export = self.preview = self.pending = None
@@ -122,6 +116,7 @@ class ThumbnailPanel(ttk.Frame):
         before = len(self.paths)
         self.paths = list(dict.fromkeys(self.paths + [Path(p).absolute() for p in files]))
         if len(self.paths) > before:
+            self.stamps.update((p, file_stamp(p)) for p in self.paths[before:])
             self.rebuild(before)
         else:
             self.status.configure(text='이미 목록에 있는 파일입니다.')
@@ -131,6 +126,7 @@ class ThumbnailPanel(ttk.Frame):
         if selected and not self.export:
             for i in selected:
                 self.results.pop(self.paths[i], None)
+                self.stamps.pop(self.paths[i], None)
             self.paths = [p for i, p in enumerate(self.paths) if i not in selected]
             self.rebuild(min(selected))
 
@@ -140,6 +136,7 @@ class ThumbnailPanel(ttk.Frame):
             return
         self.paths.clear()
         self.results.clear()
+        self.stamps.clear()
         self.batch_settings = None
         self.folder = None
         self.folder_btn.pack_forget()
@@ -272,6 +269,14 @@ class ThumbnailPanel(ttk.Frame):
         else:
             indices = tuple(i for i, path in enumerate(self.paths)
                             if path in self.results and self.results[path].state == state)
+            if state == '미처리':
+                for i in indices:
+                    source = self.paths[i]
+                    if self.stamps.get(source) is None or file_stamp(source) != self.stamps[source]:
+                        self.results[source] = Result('확인 필요', self.results[source].folder, note=CHANGED)
+                        self.render_result(i)
+                indices = tuple(i for i in indices if self.results[self.paths[i]].state == state)
+                self.update_recovery()
             if not indices:
                 return
             settings = self.batch_settings
@@ -287,6 +292,7 @@ class ThumbnailPanel(ttk.Frame):
                 return
             folder = Path(chosen)
         paths = tuple(self.paths[i] for i in indices)
+        self.stamps.update((p, file_stamp(p)) for p in paths)
         self.stop.clear()
         try:
             self.export = self.pool.submit(export_thumbnails, settings, paths,
