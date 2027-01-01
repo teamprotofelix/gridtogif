@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
-from PIL import Image, ImageChops, ImageDraw, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
 from gif_grid import Collage, MeasuredGrid
 
@@ -854,7 +854,7 @@ def _reject_scene(trace, reason, image=None, boxes=None):
     return None
 
 
-def _scene_layout(image, *, refine=True, trace=None):
+def _scene_layout(image, *, refine=True, trace=None, retry=False):
     """Try edge-to-edge photo sheets and T junctions on opaque inputs."""
     w, h = image.size
     if min(w, h) < 56 or w*h > 40_000_000 or max(w, h) > 65535:
@@ -900,7 +900,10 @@ def _scene_layout(image, *, refine=True, trace=None):
         boxes = _nested_panels(image, boxes, vertical, (axis[0][1], axis[1][0]))
     if refine and 3 <= len(boxes) <= 144:
         boxes, xs, ys = _refine_bands(image, boxes, xs, ys, seams)
-    return _validated_scene(image, boxes, xs, ys, trace)
+    result = _validated_scene(image, boxes, xs, ys, trace)
+    if result is None and retry:
+        return _retry_held(image, boxes, trace)
+    return result
 
 
 def _validated_scene(image, boxes, xs, ys, trace=None):
@@ -919,7 +922,99 @@ def _validated_scene(image, boxes, xs, ys, trace=None):
         grid = MeasuredGrid(image.size, xs, ys)
     else:
         grid = Collage(image.size, tuple(sorted(boxes, key=lambda box: (box[1], box[0]))))
-    return Assessment(Confidence.HIGH, '두 방향의 선명한 사진 경계를 찾았습니다.', grid)
+    result = Assessment(Confidence.HIGH, '두 방향의 선명한 사진 경계를 찾았습니다.', grid)
+    if trace is not None:
+        trace.append(('scene', result))
+    return result
+
+
+def _retry_edges(image, boxes):
+    """Require a solid gutter and distinct content on both sides of every seam."""
+    edges = list(_adjacent_edges(boxes))
+    if len(edges) != len(boxes) or len({edge[0] for edge in edges}) != 2:
+        return False
+    pixels = image.load()
+    colors = []
+    for vertical, a, b, lo, hi in edges:
+        points = _samples(lo+3, hi-3)
+
+        def line(pos):
+            return [pixels[pos, i] if vertical else pixels[i, pos] for i in points]
+
+        middle = line((a+b)//2)
+        color = tuple(sorted(ch)[len(points)//2] for ch in zip(*middle))
+        colors.append(color)
+        if sum(_distance(p, color) <= 25 for p in middle) < .85*len(points):
+            return False
+        for pos in (a-2, b+1):
+            if sum(_distance(p, color) > 25 for p in line(pos)) < .75*len(points):
+                return False
+        # An uninterrupted scene seen through a window often has excellent
+        # contrast against the bars but matching pixels across them.
+        unlike = sum(_distance(p, q) >= 32 for p, q in zip(line(a-4), line(b+3)))
+        if unlike < .65*len(points):
+            return False
+    return all(_distance(color, colors[0]) <= 28 for color in colors)
+
+
+def _retry_held(image, rejected, trace):
+    """Revisit narrow extra panels, retaining only original-resolution coordinates."""
+    w, h = image.size
+    # Limit full-resolution median filtering to bounded, ambiguous layouts.
+    if w*h > 4_000_000 or not 4 <= len(rejected) <= 9:
+        return None
+    boxes = []
+    for box in rejected:
+        x, y, r, b = box
+        short = min(r-x, b-y)
+        if short >= 40:
+            boxes.append(box)
+        elif not 2 <= short <= 16:
+            return None
+        elif (r-x == short and (x == 0 or r == w)) or (b-y == short and (y == 0 or b == h)):
+            return None
+    if len(boxes) not in (3, 4) or len(boxes) == len(rejected):
+        return None
+    boxes = tuple(sorted(boxes, key=lambda box: (box[1], box[0])))
+    if not _retry_edges(image, boxes):
+        if trace is not None:
+            trace.append(('retry_edges', Assessment(Confidence.HOLD, '구분선과 양쪽 사진의 차이가 불충분합니다.')))
+        return None
+    grid = Collage(image.size, boxes)
+
+    # Only the original boxes can be promoted to automatic export.
+    confirmed = False
+    conflict = None
+    for stage in ('retry_scaled', 'retry_median'):
+        if stage == 'retry_scaled':
+            sample = image.resize((round(w*.75), round(h*.75)), Image.Resampling.BICUBIC)
+        else:
+            sample = image.filter(ImageFilter.MedianFilter(3))
+        with sample:
+            result = _scene_layout(sample)
+            if not result:
+                if trace is not None:
+                    trace.append((stage, Assessment(Confidence.HOLD, '교차 검증 후보가 없습니다.')))
+                continue
+            candidate = result.grid
+            dims = candidate.dimensions if isinstance(candidate, MeasuredGrid) else ()
+            raw = candidate.layout(sample.size, *dims).boxes
+            mapped = tuple(tuple(round(v*image.size[i % 2]/sample.size[i % 2])
+                                 for i, v in enumerate(box)) for box in raw)
+            agrees = _matches(boxes, mapped, 2)
+            if agrees:
+                confirmed = True
+            else:
+                conflict = Collage(image.size, mapped)
+            if trace is not None:
+                reason = '원본과 일치합니다.' if agrees else '원본과 경계가 다릅니다.'
+                trace.append((stage, Assessment(Confidence.REVIEW, reason, Collage(image.size, mapped))))
+    if not confirmed:
+        return None
+    if conflict:
+        return Assessment(Confidence.REVIEW, '재검사 결과가 서로 다릅니다. 분할 영역을 확인하세요.',
+                          grid, alternative=conflict)
+    return Assessment(Confidence.HIGH, '좁은 구분선을 원본과 재검사 이미지에서 확인했습니다.', grid)
 
 
 def _unified_candidate(image, trace=None):
@@ -935,9 +1030,7 @@ def _unified_candidate(image, trace=None):
     if collage.confidence is Confidence.HIGH:
         return collage
     rgba = image if image.mode == 'RGBA' else image.convert('RGBA')
-    scene = _scene_layout(rgba, trace=trace)
-    if trace is not None and scene is not None:
-        trace.append(('scene', scene))
+    scene = _scene_layout(rgba, trace=trace, retry=collage.confidence is Confidence.HOLD)
     if collage.confidence is Confidence.REVIEW:
         # Soft white gutters can yield a low-contrast mask. Only accept
         # when independent edge measurements confirm every rectangle.
