@@ -5,7 +5,7 @@ import re
 
 from PIL import Image, UnidentifiedImageError
 
-from gif_grid import load_image, publish_new, staged_output
+from gif_grid import source_identity, verify_input, load_image, publish_new, staged_output
 from worklist import folder_images
 
 
@@ -42,12 +42,14 @@ class Thumbnail:
         return result, original, size
 
     def save(self, source, folder, *, next_numbers=None):
+        identity = source_identity(source)
         tile, _, size = self.render(source)
         with tile, staged_output(folder) as temp:
             if self.format == 'JPG':
                 tile.save(temp, format='JPEG', quality=90)
             else:
                 tile.save(temp, format='PNG')
+            verify_input(identity)
             # A hint only. publish_new still arbitrates every collision, even
             # if another process creates a file between two saves.
             key = Path(source.stem)

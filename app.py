@@ -9,15 +9,18 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
-from gif_grid import Collage, MeasuredGrid, grid_layout, load_image, save_gif, single_destination
+from decisions import protect_preview
+from export_events import ExportEvents
+from gif_grid import (Collage, InputChanged, MeasuredGrid, grid_layout, load_image, save_gif,
+                      single_destination, source_identity)
 from collage_editor import CollageEditor
 from sequence_panel import SequencePanel
 from thumbnail_panel import ThumbnailPanel
 from guides import (Assessment, Confidence, assess_collage, assess_grid, assess_unified,
                     boundary_points, differing_edges, suggest, viewport)
-from preview import PreviewWorker, Request, ReviewChanged, source_identity
-from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
-                   recovery_jobs, review_note, run_jobs, snapshot, targets)
+from preview import PreviewWorker, Request, ReviewChanged
+from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest,
+                   recovery_jobs, review_note, snapshot, targets)
 import recovery
 from worklist import file_stamp, GridOverride, WorkList, folder_images
 from review_files import SUFFIX, match_reviews, save_reviews
@@ -543,7 +546,7 @@ class App:
         self.playing = True
         self.folder = None
         self.busy = False
-        self.events = queue.Queue()
+        self.events = ExportEvents()
         self.defaults = dict(
             rows='3', cols='3', outer='0', gutter='0', duration='200', limit='0',
             output='GIF', photo_format='PNG', quality='95',
@@ -1278,6 +1281,7 @@ class App:
 
     def update_list(self, key=None):
         self.tree.delete(*self.tree.get_children())
+        self.labels = self.work.labels()
         for item in self.work.items.values():
             self.tree.insert('', 'end', iid=item.id)
             self.render(item)
@@ -1295,7 +1299,7 @@ class App:
             state = '검토 완료'
         icon = {'완료': '✓', '실패': '!', '오류': '!', '대기': '○',
                 '확인 필요': '?', '보류': '–', '검토 완료': '✓'}.get(state, '…')
-        label = ('[개별] ' if item.override else '') + self.work.label(item)
+        label = ('[개별] ' if item.override else '') + self.labels[item.id]
         self.tree.item(item.id, values=('☑' if item.checked else '☐', label,
                                         f'{icon} {state}', item.size))
         if item.id == self.current:
@@ -1807,12 +1811,6 @@ class App:
         else:
             self.save_selected()
 
-    def protect_preview(self, job):
-        if (job.automatic and job.id == self.current and self.preview_digest
-                and self.visual_key and job.collage == self.visual_key.collage):
-            return replace(job, review_digest=self.preview_digest)
-        return job
-
     def save_checked(self):
         items = self.work.checked
         if self.busy or not items:
@@ -1827,7 +1825,8 @@ class App:
         if folder:
             mode = DETECTION_MODES[self.detection.get()] if automatic else False
             jobs = snapshot(items, settings, folder, automatic=automatic, collage=mode)
-            self.start_batch(tuple(self.protect_preview(job) for job in jobs))
+            self.start_batch(tuple(protect_preview(job, self.current, self.visual_key, self.preview_digest)
+                                   for job in jobs))
 
     def auto_save(self):
         if self.busy or not self.current:
@@ -1843,7 +1842,7 @@ class App:
                 return
             job = Job(item.id, item.path, settings, folder,
                       automatic=True, collage=DETECTION_MODES[self.detection.get()])
-            job = self.protect_preview(job)
+            job = protect_preview(job, self.current, self.visual_key, self.preview_digest)
         except ValueError as exc:
             messagebox.showerror('저장 설정 오류', str(exc))
             return
@@ -1854,23 +1853,15 @@ class App:
         self.frame_status.configure(text='')
         self.bar.configure(maximum=1, value=0)
         self.show_progress_panel()
-        events = self.events
-
-        def worker():
-            try:
-                result = process(job, lambda u: events.put(('auto', u)))
-            except Exception as exc:
-                result = Update(job, '실패', error=f'{type(exc).__name__} {exc}')
-            events.put(('auto', result))
-
         try:
-            threading.Thread(target=worker, name='auto-save', daemon=True).start()
+            threading.Thread(target=self.events.automatic, args=(job, self.worker.decisions),
+                             name='auto-save', daemon=True).start()
         except RuntimeError as exc:
             self.auto_event(Update(job, '실패', error=str(exc)))
 
     def refresh_changed_preview(self, update):
-        if (update.job.automatic and update.job.id == self.current
-                and update.state == '확인 필요' and update.job.review_digest is not None):
+        if (update.job.id == self.current and update.state == '확인 필요'
+                and (update.job.review_digest is not None or not self.same_source())):
             self.worker.invalidate(clear=True)
             self.reset_preview()
             self.schedule_refresh()
@@ -1956,6 +1947,7 @@ class App:
         self.update_controls()
         self.single_btn.configure(text='GIF 제작 중…')
         image = self.image
+        expected = self.preview_identity
         job = Job(self.single_item.id, self.single_item.path, settings, dest.parent,
                   review_digest=digest)
 
@@ -1969,9 +1961,12 @@ class App:
                 export_layout, export_order = settings.plan(source) if job.review_digest else (layout, order)
                 result = save_gif(source, export_layout, export_order, dest, ms, size, loop, bg,
                                   lambda n, t: self.events.put(('progress', n, t)),
-                                  overwrite=overwrite)
+                                  overwrite=overwrite, expected=expected)
                 self.events.put(('done',dest,result))
-            except Exception as e: self.events.put(('error', explain_failure('write', e)))
+            except InputChanged as exc:
+                self.events.put(('review_changed', Update(job, '확인 필요', cause=str(exc))))
+            except Exception as e:
+                self.events.put(('error', explain_failure('write', e)))
         threading.Thread(target=worker,daemon=True).start()
 
     def save_reviewed(self):
@@ -2100,20 +2095,9 @@ class App:
             apply_update(item, Update(job, '대기'))
             self.render(item)
         self.update_controls()
-        events, stop = self.events, self.stop
-
-        def worker():
-            failure = '작업 스레드가 예기치 않게 종료되었습니다.'
-            try:
-                run_jobs(jobs, events.put, stop)
-                failure = None
-            except Exception as exc:
-                failure = f'{type(exc).__name__} {exc}'
-            finally:
-                events.put(('finished', failure))
-
         try:
-            threading.Thread(target=worker, daemon=True).start()
+            threading.Thread(target=self.events.batch, args=(jobs, self.stop, self.worker.decisions),
+                             name='batch-save', daemon=True).start()
         except RuntimeError as exc:
             self.finish_batch(str(exc))
 
@@ -2189,42 +2173,40 @@ class App:
                 self.apply_preview(*result)
             except (tk.TclError, MemoryError) as exc:
                 self.preview_failed(str(exc) or '미리보기 메모리가 부족합니다.')
-        try:
-            while True:
-                event=self.events.get_nowait()
-                if isinstance(event, Update):
-                    self.batch_event(event)
-                    continue
-                if event[0] == 'reviews':
-                    self.finish_import(*event[1:])
-                    continue
-                if event[0] == 'auto':
-                    self.auto_event(event[1])
-                    continue
-                if event[0] == 'finished':
-                    self.finish_batch(event[1])
-                    continue
-                if event[0] == 'review_changed':
-                    self.busy = False
-                    apply_update(self.single_item, event[1])
-                    self.render(self.single_item)
-                    self.update_controls()
-                    self.notice.configure(text='원본 변경 · 다시 검토하세요.')
-                    continue
-                if event[0]=='progress': self.single_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
-                else:
-                    self.busy = False
-                    item = self.single_item
-                    item.state = '완료' if event[0] == 'done' else '실패'
-                    item.result = event[1] if event[0] == 'done' else None
-                    item.error = '' if item.result else event[1]
-                    if item.result:
-                        self.folder = item.result.parent
-                    self.render(item)
-                    self.update_controls()
-                    if event[0]=='done': messagebox.showinfo('GIF 저장 완료',f'{event[1]}\n\n{event[2][0]}×{event[2][1]}px')
-                    else: messagebox.showerror('GIF 저장 실패',event[1])
-        except queue.Empty: pass
+        for event in self.events.drain():
+            if isinstance(event, Update):
+                self.batch_event(event)
+                continue
+            if event[0] == 'reviews':
+                self.finish_import(*event[1:])
+                continue
+            if event[0] == 'auto':
+                self.auto_event(event[1])
+                continue
+            if event[0] == 'finished':
+                self.finish_batch(event[1])
+                continue
+            if event[0] == 'review_changed':
+                self.busy = False
+                self.refresh_changed_preview(event[1])
+                apply_update(self.single_item, event[1])
+                self.render(self.single_item)
+                self.update_controls()
+                self.notice.configure(text='원본 변경 · 다시 검토하세요.')
+                continue
+            if event[0]=='progress': self.single_btn.configure(text=f'제작 중 {event[1]}/{event[2]}')
+            else:
+                self.busy = False
+                item = self.single_item
+                item.state = '완료' if event[0] == 'done' else '실패'
+                item.result = event[1] if event[0] == 'done' else None
+                item.error = '' if item.result else event[1]
+                if item.result:
+                    self.folder = item.result.parent
+                self.render(item)
+                self.update_controls()
+                if event[0]=='done': messagebox.showinfo('GIF 저장 완료',f'{event[1]}\n\n{event[2][0]}×{event[2][1]}px')
+                else: messagebox.showerror('GIF 저장 실패',event[1])
         self.poll_job = self.root.after(20, self.poll)
 
     def on_destroy(self, event):

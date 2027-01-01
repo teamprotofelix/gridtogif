@@ -21,7 +21,7 @@ def source_stamp(path):
 
 
 def verify_sources(stamps):
-    for stamp in stamps:
+    for stamp in dict.fromkeys(stamps):
         path = stamp[0]
         if source_stamp(path) != stamp:
             raise SourceChanged(f'{path.name} · 원본이 변경됐습니다. 새 미리보기를 확인한 후 다시 저장하세요.')

@@ -1,15 +1,16 @@
 """Batch conversion without Tk dependencies."""
 from dataclasses import dataclass, replace
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from PIL import Image
 
+from decisions import pixel_digest
 from guides import Confidence, assess_auto_collage, assess_grid, assess_unified
 
-from gif_grid import (Collage, MeasuredGrid, OutputLimitError, load_image, grid_layout, frame_order, publish_new,
-                      staged_output, validate_output, write_gif)
+from gif_grid import (Collage, InputChanged, MeasuredGrid, OutputLimitError, frame_order, grid_layout,
+                      load_image, publish_new, source_identity, staged_output, validate_output,
+                      verify_input, write_gif)
 
 
 @dataclass(frozen=True)
@@ -50,14 +51,17 @@ class Settings:
         return layout, order
 
 
-def publish_batch(temp, folder, stem):
+def publish_batch(temp, folder, stem, next_numbers=None):
     """Claim a unique name even when two instances export to the same folder."""
-    number = 1
+    key = folder, Path(stem), 'gif'
+    number = next_numbers.get(key, 1) if next_numbers is not None else 1
     while True:
         suffix = '' if number == 1 else f'_{number}'
         target = folder / f'{stem}_animated{suffix}.gif'
         try:
             publish_new(temp, target)
+            if next_numbers is not None:
+                next_numbers[key] = number + 1
             return target
         except FileExistsError:
             number += 1
@@ -186,9 +190,10 @@ def _publish_folder(staged, parent, stem):
     return folder
 
 
-def _publish_photos(staged, parent, stem, names):
+def _publish_photos(staged, parent, stem, names, next_numbers=None):
     """Claim a common prefix for the whole set without replacing existing files."""
-    number = 1
+    key = parent, Path(stem), Path(names[0]).suffix
+    number = next_numbers.get(key, 1) if next_numbers is not None else 1
     while True:
         prefix = stem if number == 1 else f'{stem}_{number}'
         targets = tuple(parent / (prefix + name[len(stem):]) for name in names)
@@ -201,6 +206,8 @@ def _publish_photos(staged, parent, stem, names):
                 source = staged / name
                 publish_new(source, target)
                 published.append((source, target))
+            if next_numbers is not None:
+                next_numbers[key] = number
             return targets
         except BaseException as exc:
             # Windows publish moves the source. Restore it before retrying
@@ -226,7 +233,7 @@ def _save_photo(image, box, target, settings):
                 rgb.save(target, format='JPEG', quality=settings.quality, subsampling=0)
 
 
-def _export(job, image, layout, order, notify):
+def _export(job, image, layout, order, notify, identity, next_numbers):
     settings = job.settings
     stem = job.path.stem
     photos = list(dict.fromkeys(order)) if settings.output != 'gif' else []
@@ -242,7 +249,8 @@ def _export(job, image, layout, order, notify):
     if settings.output == 'gif':
         with staged_output(job.folder) as temp:
             encode(temp)
-            return publish_batch(temp, job.folder, stem), ()
+            verify_input(identity)
+            return publish_batch(temp, job.folder, stem, next_numbers), ()
 
     with TemporaryDirectory(dir=job.folder, prefix='.gridgif-') as temp:
         staged = Path(temp)
@@ -253,24 +261,16 @@ def _export(job, image, layout, order, notify):
             names.append(path.name)
             progress(n)
         if settings.output == 'photos':
-            return job.folder, _publish_photos(staged, job.folder, stem, names)
+            verify_input(identity)
+            return job.folder, _publish_photos(staged, job.folder, stem, names, next_numbers)
         encode(staged / f'{stem}_animated.gif')
+        verify_input(identity)
         folder = _publish_folder(staged, job.folder, stem)
         return folder, tuple(folder / name for name in names)
 
 
-def pixel_digest(image):
-    """Fingerprint the exact oriented RGBA pixels without copying the full sheet."""
-    digest = sha256(f'{image.width}x{image.height}:{image.mode}'.encode())
-    step = max(1, 1_048_576 // image.width)
-    for top in range(0, image.height, step):
-        with image.crop((0, top, image.width, min(top+step, image.height))) as strip:
-            digest.update(strip.tobytes())
-    return digest.digest()
-
-
-def changed_review(job, image):
-    if job.review_digest is not None and pixel_digest(image) != job.review_digest:
+def changed_review(job, image, digest=None):
+    if job.review_digest is not None and (digest or pixel_digest(image)) != job.review_digest:
         if job.automatic:
             return Update(job, '확인 필요', cause='미리보기 후 원본이 변경됐습니다. 경계를 다시 확인하세요.')
         return Update(replace(job, collage=isinstance(job.settings.measured, Collage)),
@@ -299,19 +299,21 @@ def detected_settings(settings, grid):
     return settings, ''
 
 
-def process(job, notify):
+def process(job, notify, *, decisions=None, next_numbers=None):
     settings = job.settings
     stage = 'read'
     try:
+        identity = source_identity(job.path)
         with load_image(job.path) as image:
-            changed = changed_review(job, image)
+            digest = pixel_digest(image) if job.review_digest else None
+            changed = changed_review(job, image, digest)
             if changed:
                 return changed
             stage = 'grid'
             if job.automatic:
-                # Analyze and encode the same decoded pixels, even if the file
-                # is replaced while this job is running.
-                assessment = analyze(image, job.collage)
+                # Reuse geometry only for the pixels just decoded for export.
+                hit = decisions.lookup(identity, job.collage, image, digest) if decisions else None
+                assessment = hit[0] if hit else analyze(image, job.collage)
                 if assessment.confidence is not Confidence.HIGH or assessment.grid is None:
                     return Update(job, assessment.confidence.value, cause=assessment.reason)
                 settings, warning = detected_settings(settings, assessment.grid)
@@ -320,19 +322,23 @@ def process(job, notify):
                 job = replace(job, settings=settings)
             layout, order = settings.plan(image)
             stage = 'write'
-            target, paths = _export(job, image, layout, order, notify)
+            target, paths = _export(job, image, layout, order, notify, identity, next_numbers)
+    except InputChanged as exc:
+        return Update(job, '확인 필요', cause=str(exc))
     except (OSError, ValueError, MemoryError, Image.DecompressionBombError, SyntaxError) as exc:
         return Update(job, '실패', error=explain_failure(stage, exc), cause=str(exc))
     return Update(job, '완료', result=target, photo_paths=paths)
 
 
-def run_jobs(jobs, notify, stop):
+def run_jobs(jobs, notify, stop, *, decisions=None):
+    # Per-run hints only. Atomic publication still resolves concurrent writers.
+    next_numbers = {}
     for job in jobs:
         if stop.is_set():
             notify(Update(job, '미처리'))
             continue
         notify(Update(job, '처리 중'))
-        notify(process(job, notify))
+        notify(process(job, notify, decisions=decisions, next_numbers=next_numbers))
 
 
 def convert(paths, folder, settings, notify, stop):

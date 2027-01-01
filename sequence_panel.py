@@ -41,10 +41,13 @@ class PreviewCache:
 
     def prepare(self, seq, stop):
         stamps = []
+        by_path = {}
         for path in seq.paths:
             if stop.is_set():
                 return
-            stamps.append(source_stamp(path))
+            if path not in by_path:
+                by_path[path] = source_stamp(path)
+            stamps.append(by_path[path])
         active = set(stamps)
         self.tiles = {k: v for k, v in self.tiles.items() if k in active}
         # Limit the whole preview to 12 MP, even with many large originals.
