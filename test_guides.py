@@ -3,10 +3,24 @@ import unittest
 from PIL import Image
 
 from gif_grid import grid_layout
-from guides import boundary_points, viewport
+from guides import boundary_points, differing_edges, viewport
 
 
 class GuideTests(unittest.TestCase):
+    def test_shared_edges_are_excluded_from_candidate_differences(self):
+        single = ((0, 0, 100, 100),)
+        pair = ((0, 0, 40, 100), (40, 0, 100, 100))
+        self.assertEqual(differing_edges(single, pair), [((40, 0, 40, 100), 1)])
+        self.assertEqual(differing_edges(pair, single), [((40, 0, 40, 100), 0)])
+        self.assertFalse(differing_edges(pair, pair[::-1]))
+
+    def test_same_count_different_boundaries(self):
+        first = ((0, 0, 40, 100), (44, 0, 100, 100))
+        second = ((0, 0, 42, 100), (44, 0, 100, 100))
+        edges = differing_edges(first, second)
+        self.assertEqual(edges[:2], [((40, 0, 40, 100), 0), ((42, 0, 42, 100), 1)])
+        self.assertEqual([e for e, _ in edges], [e for e, _ in differing_edges(second, first)])
+
     def test_boundary_points_include_outer_and_inner(self):
         layout = grid_layout(316, 256, 3, 3, 5, 3)
         points = boundary_points(layout)

@@ -17,6 +17,40 @@ def boundary_points(layout):
     return [(x, y) for y in ys for x in xs]
 
 
+def differing_edges(first, second):
+    """Return only the parts of rectangle outlines present in one layout.
+
+    Sweep endpoints separately on each line. Adjacent panels may share
+    an edge, so count coverage instead of comparing whole rectangles.
+    """
+    lines = {}
+    for side, boxes in enumerate((first, second)):
+        for x, y, r, b in boxes:
+            for vertical, pos, lo, hi in ((True, x, y, b), (True, r, y, b),
+                                         (False, y, x, r), (False, b, x, r)):
+                events = lines.setdefault((vertical, pos), {})
+                events.setdefault(lo, [0, 0])[side] += 1
+                events.setdefault(hi, [0, 0])[side] -= 1
+    segments = []
+    for (vertical, pos), events in sorted(lines.items()):
+        counts = [0, 0]
+        start = None
+        for end, changes in sorted(events.items()):
+            if start is not None and bool(counts[0]) != bool(counts[1]):
+                segment = (pos, start, pos, end) if vertical else (start, pos, end, pos)
+                segments.append((segment, 0 if counts[0] else 1))
+            for side in range(2):
+                counts[side] += changes[side]
+            start = end
+
+    def longest_first(item):
+        segment, _ = item
+        x, y, r, b = segment
+        return -(r-x + b-y), segment
+
+    return sorted(segments, key=longest_first)
+
+
 def viewport(image, layout, box, show_mask):
     """Crop only the visible pixels. Layout right and bottom coordinates are exclusive."""
     tile = image.crop(box)

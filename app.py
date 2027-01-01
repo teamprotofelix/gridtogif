@@ -8,13 +8,14 @@ import tkinter as tk
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from PIL import ImageTk
+from PIL import Image, ImageTk
 from gif_grid import Collage, MeasuredGrid, grid_layout, load_image, save_gif, single_destination
 from collage_editor import CollageEditor
 from sequence_panel import SequencePanel
 from thumbnail_panel import ThumbnailPanel
-from guides import Assessment, Confidence, assess_collage, assess_grid, assess_unified, boundary_points, suggest, viewport
-from preview import PreviewWorker, Request, source_identity
+from guides import (Assessment, Confidence, assess_collage, assess_grid, assess_unified,
+                    boundary_points, differing_edges, suggest, viewport)
+from preview import PreviewWorker, Request, ReviewChanged, source_identity
 from batch import (Job, Settings, Update, apply_update, changed_review, explain_failure, pixel_digest, process,
                    recovery_jobs, review_note, run_jobs, snapshot, targets)
 from worklist import GridOverride, WorkList, folder_images
@@ -35,11 +36,17 @@ DETECTION_MODES = {name: mode for mode, name in DETECTION_NAMES.items()}
 
 
 class GridDialog(simpledialog.Dialog):
-    def __init__(self, parent, item, common, image=None, *, more_reviews=False):
+    def __init__(self, parent, item, common, image=None, *, more_reviews=False, sequence=None):
         self.item = item
         self.common = common
         self.review_job = item.job if item.state in ('보류', '확인 필요') else None
         self.review_digest = item.review_digest
+        self.sequence = sequence
+        self.skipped = False
+        self.source_stamp = None
+        self.differences = []
+        self.candidate_label = 'A'
+        self.zoom = 1
         self.more_reviews = more_reviews
         self.advance = False
         # A skipped job may have read newer pixels than the main preview.
@@ -58,6 +65,9 @@ class GridDialog(simpledialog.Dialog):
         self.dimensions = (active.rows, active.cols) if self.item.override and self.item.override.rows else None
         self.measured = active.measured
         title = self.item.path.name
+        if self.sequence:
+            index, total = self.sequence
+            title = f'연속 검토 {index}/{total} · {self.item.state} · {title}'
         ttk.Label(master, text=title, wraplength=620, foreground=ACCENT).pack(anchor='w', pady=5)
         grid = ttk.Frame(master)
         grid.pack(fill='x', pady=3)
@@ -118,6 +128,7 @@ class GridDialog(simpledialog.Dialog):
         self.mask = tk.BooleanVar(self, True)
         ttk.Checkbutton(nav, text='잘림 표시', variable=self.mask,
                         command=self.redraw).pack(side='left', padx=6)
+        self.diff_btn = ttk.Button(nav, width=-1, command=self.toggle_differences)
         self.position = ttk.Label(nav)
         self.position.pack(side='right')
         self.canvas.bind('<Configure>', self.redraw)
@@ -142,16 +153,42 @@ class GridDialog(simpledialog.Dialog):
     def compare_candidate(self):
         current = self.assessment
         if current and current.alternative and self.analysis_job is None:
+            point, origin, zoom = self.point, self.origin, self.zoom
+            self.candidate_label = self.other_label()
             self.set_collage(replace(current, grid=current.alternative, alternative=current.grid))
+            self.point, self.origin, self.zoom = point, origin, zoom
             self.redraw()
+
+    def other_label(self):
+        return 'B' if self.candidate_label == 'A' else 'A'
+
+    def toggle_differences(self):
+        self.zoom = 1 if self.zoom > 1 else 3
+        self.point = 0
+        self.origin = None
+        self.redraw()
+
+    def clear_comparison(self):
+        self.diff_btn.pack_forget()
+        self.compare_btn.pack_forget()
+        self.differences = []
+        self.zoom = 1
+        self.origin = None
 
     def show_assessment(self, result):
         self.assessment = result
+        self.clear_comparison()
         if result.alternative:
-            self.compare_btn.configure(text=f'{len(result.alternative.boxes)}장 후보 보기')
+            boxes, other = result.grid.boxes, result.alternative.boxes
+            self.differences = differing_edges(boxes, other)
+            self.compare_btn.configure(text=f'후보 {self.other_label()} 보기 · {len(other)}장')
             self.compare_btn.pack(side='right')
-        else:
-            self.compare_btn.pack_forget()
+            if self.differences:
+                self.diff_btn.pack(side='left')
+                self.zoom = 3
+                self.note.configure(text=f'후보 {self.candidate_label} · {len(boxes)}장   하늘색은 현재 경계, '
+                                         '노란 점선은 다른 후보, 빨간색은 제외 영역입니다.')
+        self.redraw()
         held = result.confidence is Confidence.HOLD
         self.apply_btn.configure(state='disabled' if held else 'normal')
         color = ACCENT if result.confidence is Confidence.HIGH else '#ffd15f'
@@ -174,7 +211,7 @@ class GridDialog(simpledialog.Dialog):
 
     def use_uniform(self):
         if self.assessment and self.assessment.alternative:
-            self.compare_btn.pack_forget()
+            self.clear_comparison()
             self.assessment = Assessment(Confidence.REVIEW, '수동 경계를 확인하세요.')
         self.measured = None
         self.show_dimensions()
@@ -214,7 +251,8 @@ class GridDialog(simpledialog.Dialog):
     def drag(self, event):
         x, y, origin = self.anchor
         if origin:
-            self.origin = (origin[0]+x-event.x, origin[1]+y-event.y)
+            self.origin = (origin[0]+round((x-event.x)/self.zoom),
+                           origin[1]+round((y-event.y)/self.zoom))
             self.redraw()
 
     def redraw(self, *_):
@@ -227,31 +265,44 @@ class GridDialog(simpledialog.Dialog):
         except ValueError:
             self.position.configure(text='외곽과 간격을 확인하세요.')
             return
-        points = boundary_points(layout)
+        zoom = self.zoom
+        if zoom > 1:
+            points = [((x+r)//2, (y+b)//2) for (x, y, r, b), _ in self.differences]
+        else:
+            points = boundary_points(layout)
+        self.diff_btn.configure(text='100%로 보기' if zoom > 1 else '차이 확대')
         self.point %= len(points)
         width, height = cv.winfo_width(), cv.winfo_height()
-        if min(width, height) <= 1:
+        if min(width, height) < max(2, zoom):
             return
-        label = '캔버스' if layout.irregular else '셀'
-        self.position.configure(text=f'경계 {self.point+1}/{len(points)} · {label} {layout.size[0]}×{layout.size[1]}')
+        label = '차이' if zoom > 1 else '경계'
+        self.position.configure(text=f'{zoom*100}% · {label} {self.point+1}/{len(points)} · 영역 {len(layout.boxes)}개')
         if self.origin is None:
             cx, cy = points[self.point]
-            self.origin = (cx-width//2, cy-height//2)
+            self.origin = (cx-width//(2*zoom), cy-height//(2*zoom))
         x, y = self.origin
-        w, h = min(width, self.image.width), min(height, self.image.height)
+        w, h = min(width//zoom, self.image.width), min(height//zoom, self.image.height)
         x = max(0, min(x, self.image.width-w))
         y = max(0, min(y, self.image.height-h))
         self.origin = (x, y)
         tile = viewport(self.image, layout, (x, y, x+w, y+h), self.mask.get())
+        if zoom > 1:
+            tile = tile.resize((w*zoom, h*zoom), Image.Resampling.NEAREST)
         self.photo = ImageTk.PhotoImage(tile, master=self)
-        left, top = (width-w)//2, (height-h)//2
+        left, top = (width-w*zoom)//2, (height-h*zoom)//2
+
+        def screen(u, v):
+            return left+(u-x)*zoom, top+(v-y)*zoom
+
         cv.create_image(left, top, image=self.photo, anchor='nw')
         if self.mask.get():
             for u, v, right, bottom in layout.boxes:
-                cv.create_rectangle(left+u-x, top+v-y, left+right-x, top+bottom-y,
-                                    outline='#60e5ff', dash=(4, 3))
-            cx, cy = points[self.point]
-            px, py = left+cx-x, top+cy-y
+                cv.create_rectangle(*screen(u, v), *screen(right, bottom), outline='#60e5ff')
+            for (u, v, right, bottom), side in self.differences:
+                cv.create_line(*screen(u, v), *screen(right, bottom), width=2,
+                               fill='#ffd15f' if side else '#60e5ff', dash=(5, 3) if side else (),
+                               tags='difference')
+            px, py = screen(*points[self.point])
             cv.create_oval(px-8, py-8, px+8, py+8, outline='#ffd15f', width=2)
 
     def edit_boxes(self):
@@ -282,7 +333,8 @@ class GridDialog(simpledialog.Dialog):
         self.uniform_btn.configure(state='disabled')
         self.auto_btn.configure(state='disabled')
         self.collage_btn.configure(state='disabled')
-        self.compare_btn.pack_forget()
+        self.clear_comparison()
+        self.candidate_label = 'A'
         self.edit_btn.configure(state='disabled')
         self.suggest_btn.configure(state='disabled')
         if reload_source:
@@ -299,6 +351,7 @@ class GridDialog(simpledialog.Dialog):
 
         def worker():
             try:
+                stamp = source_identity(source) if reload_source else None
                 pixels = load_image(source) if reload_source else image
                 digest = pixel_digest(pixels) if reload_source else None
                 if keep_override:
@@ -309,13 +362,13 @@ class GridDialog(simpledialog.Dialog):
                     candidate = assess_collage(pixels)
                 else:
                     candidate = assess_grid(pixels) if auto else suggest(pixels, rows, cols)
-                results.put((pixels, candidate, digest, None))
+                results.put((pixels, candidate, digest, stamp, None))
             except Exception as exc:
-                results.put((None, None, None, str(exc) or type(exc).__name__))
+                results.put((None, None, None, None, str(exc) or type(exc).__name__))
 
         def receive():
             try:
-                pixels, candidate, digest, error = results.get_nowait()
+                pixels, candidate, digest, stamp, error = results.get_nowait()
             except queue.Empty:
                 self.analysis_job = self.after(30, receive)
                 return
@@ -326,6 +379,7 @@ class GridDialog(simpledialog.Dialog):
                     return
                 self.image = pixels
                 self.review_digest = digest
+                self.source_stamp = stamp
                 self.redraw()
             held = self.assessment and self.assessment.confidence is Confidence.HOLD
             self.apply_btn.configure(state='disabled' if held else 'normal')
@@ -394,10 +448,18 @@ class GridDialog(simpledialog.Dialog):
     def buttonbox(self):
         row = ttk.Frame(self, padding=8)
         row.pack(fill='x')
-        ttk.Button(row, text='공통값으로 복귀', command=self.reset,
-                   state='normal' if self.item.override else 'disabled').pack(side='left')
-        ttk.Button(row, text='취소', width=-1, command=self.cancel).pack(side='right')
-        self.apply_btn = ttk.Button(row, text='이 파일에 적용', width=-1, style='Primary.TButton',
+        if not self.sequence:
+            ttk.Button(row, text='공통값으로 복귀', command=self.reset,
+                       state='normal' if self.item.override else 'disabled').pack(side='left')
+        ttk.Button(row, text='검토 종료' if self.sequence else '취소',
+                   width=-1, command=self.cancel).pack(side='right')
+        if self.sequence:
+            self.skip_btn = ttk.Button(row, text='건너뛰기', width=-1, command=self.skip)
+            self.skip_btn.pack(side='left', padx=6)
+        action = '적용 후 다음' if self.sequence else '이 파일에 적용'
+        if self.sequence and self.sequence[0] == self.sequence[1]:
+            action = '적용 후 종료'
+        self.apply_btn = ttk.Button(row, text=action, width=-1, style='Primary.TButton',
                                     command=self.ok)
         self.apply_btn.pack(side='right', padx=6)
         self.bind('<Return>', self.ok)
@@ -409,6 +471,10 @@ class GridDialog(simpledialog.Dialog):
             mode = DETECTION_NAMES[self.review_job.collage]
             self.title(f'{mode} 검토 · {self.item.path.name}')
             self.analyze(auto=True, collage=self.review_job.collage, reload_source=True)
+
+    def skip(self):
+        self.skipped = True
+        self.cancel()
 
     def reset(self):
         self.restore = True
@@ -428,6 +494,15 @@ class GridDialog(simpledialog.Dialog):
                 if not messagebox.askyesno('분할 확인', self.assessment.reason +
                                            '\n잘림 영역을 확인하셨나요? 이 파일에 적용할까요?',
                                            default='no', parent=self):
+                    return False
+            if self.source_stamp is not None:
+                try:
+                    unchanged = source_identity(self.item.path) == self.source_stamp
+                except OSError:
+                    unchanged = False
+                if not unchanged:
+                    self.apply_btn.configure(state='disabled')
+                    messagebox.showwarning('원본 변경', '원본이 변경됐습니다. 검토 창을 다시 열어 주세요.', parent=self)
                     return False
             # A later common preset must not move a reviewed rectangle.
             if self.review_digest and not values.measured and values.rows is None:
@@ -693,6 +768,7 @@ class App:
         self.list_title = ttk.Label(tools, text='작업 목록', foreground=ACCENT)
         self.list_title.pack(side='left')
         self.review_btn = ttk.Button(tools, width=-1, command=self.next_review)
+        self.series_btn = ttk.Button(tools, text='연속 검토', width=-1, command=self.review_series)
         for text, checked in [('전체 해제', False), ('전체 체크', True)]:
             ttk.Button(tools, text=text, width=-1, command=lambda v=checked: self.check_all(v)
                        ).pack(side='right', padx=2)
@@ -949,17 +1025,40 @@ class App:
         self.trim.set(preset.trim)
         self.notice.configure(text='적용 완료' if self.compact else f'적용 · {name}')
 
+    def select_review(self, key):
+        self.tree.selection_set(key)
+        self.tree.focus(key)
+        self.tree.see(key)
+        self.preview_selected()
+
     def next_review(self):
         if self.busy:
             return
         key = self.work.next_review(self.current)
         if key:
-            self.tree.selection_set(key)
-            self.tree.focus(key)
-            self.tree.see(key)
-            self.preview_selected()
+            self.select_review(key)
 
-    def adjust_current(self):
+    def review_series(self):
+        if self.busy:
+            return
+        # Snapshot once so skipping cannot cycle back to an earlier item.
+        pending = self.work.pending_reviews
+        if self.current in pending:
+            start = pending.index(self.current)
+            pending = pending[start:] + pending[:start]
+        applied = skipped = 0
+        for index, key in enumerate(pending, 1):
+            self.select_review(key)
+            outcome = self.adjust_current(sequence=(index, len(pending)))
+            if outcome == 'skip':
+                skipped += 1
+            elif outcome == 'apply':
+                applied += 1
+            else:
+                break
+        self.notice.configure(text=f'검토 적용 {applied} · 건너뜀 {skipped} · 남음 {len(self.work.pending_reviews)}')
+
+    def adjust_current(self, *, sequence=None):
         if self.busy or not self.current:
             return
         item = self.work.items[self.current]
@@ -970,7 +1069,10 @@ class App:
             return
         pending = self.work.pending_reviews
         dialog = GridDialog(self.root, item, common, self.image,
-                            more_reviews=item.id in pending and len(pending) > 1)
+                            more_reviews=not sequence and item.id in pending and len(pending) > 1,
+                            sequence=sequence)
+        if sequence and dialog.skipped is True:
+            return 'skip'
         if dialog.restore or dialog.result is not None:
             item.override = None if dialog.restore else dialog.result
             if dialog.restore:
@@ -991,6 +1093,7 @@ class App:
                 if reviewing:
                     self.reset_preview()
                 self.refresh()
+            return 'apply' if not dialog.restore else None
 
     def preset(self,r,c):
         self.vars['rows'].set(str(r)); self.vars['cols'].set(str(c))
@@ -1269,7 +1372,10 @@ class App:
             self.list_title.pack_forget()
             self.review_btn.configure(text=f'다음 검토 {pending}', state='disabled' if self.busy else 'normal')
             self.review_btn.pack(side='left')
+            self.series_btn.configure(state='disabled' if self.busy else 'normal')
+            self.series_btn.pack(side='left', padx=3)
         else:
+            self.series_btn.pack_forget()
             self.review_btn.pack_forget()
             self.list_title.pack(side='left')
         automatic = self.split_mode.get() == '자동 인식'
@@ -1438,11 +1544,14 @@ class App:
         if not self.current:
             self.field_error.grid_remove()
             return
-        settings = self.work.items[self.current].effective(settings)
+        item = self.work.items[self.current]
+        settings = item.effective(settings)
+        approved = item.review_digest if item.state == '대기' and item.override else None
         source, frame = self.source_canvas, self.animation_canvas
         request = Request(self.path, settings, (source.winfo_width(), source.winfo_height()),
                           (frame.winfo_width(), frame.winfo_height()), automatic,
-                          DETECTION_MODES[self.detection.get()] if automatic else None)
+                          DETECTION_MODES[self.detection.get()] if automatic else None,
+                          review_digest=approved)
         self.preview_duration = settings.duration
         if (request.visual_key() == self.visual_key and self.same_source()
                 and self.request.visual_key() == self.visual_key):
@@ -1481,7 +1590,14 @@ class App:
 
     def apply_preview(self, result, error):
         if error:
-            self.preview_failed(error)
+            if isinstance(error, ReviewChanged) and self.current:
+                item = self.work.items[self.current]
+                if item.state == '대기' and item.review_digest == self.request.review_digest:
+                    item.state = '확인 필요'
+                    item.job = Job(item.id, item.path, self.request.settings, item.path.parent,
+                                   collage=None, review_digest=item.review_digest)
+                    item.auto_note = str(error)
+            self.preview_failed(str(error))
             return
         self.field_error.grid_remove()
         self.preview_identity = result.identity
