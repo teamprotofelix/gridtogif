@@ -83,3 +83,11 @@ def export_thumbnails(settings, paths, folder, stop, events):
             events.put((i, None, f'{reason} {str(exc) or type(exc).__name__}'))
         else:
             events.put((i, dest, '%d×%d' % size))
+
+
+@dataclass(frozen=True)
+class Result:
+    state: str
+    folder: Path
+    output: Path | None = None
+    note: str = ''

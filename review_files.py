@@ -34,7 +34,7 @@ def _spans(values, limit):
     return spans
 
 
-def _decode_override(data):
+def decode_override(data):
     measured = data['measured']
     if measured is None:
         grid = GridOverride(**data)
@@ -100,7 +100,7 @@ def load_reviews(path):
             digest = bytes.fromhex(entry['digest'])
             if len(digest) != 32 or (name, digest) in records:
                 raise ValueError
-            records[name, digest] = _decode_override(entry['grid'])
+            records[name, digest] = decode_override(entry['grid'])
         if not records:
             raise ValueError
         return records
