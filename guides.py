@@ -716,6 +716,34 @@ def _tee_candidate(image, pair, triple):
     return False
 
 
+def _confirmed_stack(image, box, vertical, cuts):
+    """Verify multiple local dividers on a smaller crop and on both original sides."""
+    x, y, r, b = box
+    offset = x if vertical else y
+    length = (r-x) if vertical else (b-y)
+    # Keep original coordinates for export. Limit the cross-axis sample size.
+    extent = round(length * .75)
+    size = (extent, min(b-y, 128)) if vertical else (min(r-x, 128), extent)
+    with image.resize(size, Image.Resampling.BOX, box=box) as reduced:
+        check = _seams(reduced, (0, 0, *size), vertical)
+    if len(cuts) != len(check):
+        return False
+    for (a, end), pair in zip(cuts, check):
+        if any(abs(pos-offset-round(value*length/extent)) > 2
+               for pos, value in zip((a, end), pair)):
+            return False
+        # Matching shelf colours alone cannot confirm separate photographs.
+        points = _samples(y, b) if vertical else _samples(x, r)
+        pixels = image.load()
+        if vertical:
+            across = [_distance(pixels[a-4, i], pixels[end+3, i]) for i in points]
+        else:
+            across = [_distance(pixels[i, a-4], pixels[i, end+3]) for i in points]
+        if sum(delta >= 32 for delta in across) < .65*len(points):
+            return False
+    return True
+
+
 def _nested_panels(image, boxes, vertical, separator):
     """One extra level inside a strip, with a matching, solid divider."""
     a, b = separator
@@ -739,17 +767,18 @@ def _nested_panels(image, boxes, vertical, separator):
     for box in boxes:
         x, y, r, bottom = box
         cuts = _seams(image, box, vertical)
-        if len(cuts) != 1:
+        if not 1 <= len(cuts) <= 3:
             result.append(box)
             continue
-        lo, hi = cuts[0]
-        ink = band(box, lo, hi) if 2 <= hi-lo <= 32 else None
-        if ink is None or _distance(color, ink) > 32:
+        inks = [band(box, lo, hi) if 2 <= hi-lo <= 32 else None for lo, hi in cuts]
+        if (any(ink is None or _distance(color, ink) > 32 for ink in inks)
+                or (len(cuts) > 1 and not _confirmed_stack(image, box, vertical, cuts))):
             result.append(box)
-        elif vertical:
-            result.extend(((x, y, lo, bottom), (hi, y, r, bottom)))
-        else:
-            result.extend(((x, y, r, lo), (x, hi, r, bottom)))
+            continue
+        start, end = (x, r) if vertical else (y, bottom)
+        for lo, hi in (*cuts, (end, end)):
+            result.append((start, y, lo, bottom) if vertical else (x, start, r, lo))
+            start = hi
     return result
 
 
@@ -1110,7 +1139,7 @@ def _continuous_cross(image, grid):
     return dark and aligned_total < .75 * control_total
 
 
-def _adjacent_edges(boxes):
+def _adjacent_edges(boxes, *, minimum=2):
     """Shared subsegments of a divider, including partial T junctions."""
     for vertical in (True, False):
         axis = 0 if vertical else 1
@@ -1121,7 +1150,7 @@ def _adjacent_edges(boxes):
                 continue
             for right in boxes:
                 b = right[axis]
-                if not 2 <= b-a <= 24 or right[axis+2]-b < 20:
+                if not minimum <= b-a <= 24 or right[axis+2]-b < 20:
                     continue
                 lo = max(left[other], right[other])
                 hi = min(left[other+2], right[other+2])
@@ -1160,6 +1189,30 @@ def _strip_evidence(image, vertical, a, b, lo, hi):
     return dark, scores
 
 
+def _matching_depths(image, vertical, a, b, lo, hi):
+    """Look beyond a possibly underestimated bar at two distances."""
+    pixels = image.load()
+    along = _samples(lo+5, hi-5)
+
+    def line(pos):
+        return [pixels[pos, i] if vertical else pixels[i, pos] for i in along]
+
+    def matches(left, right):
+        return sum(_distance(p, q) <= 22 for p, q in zip(left, right))
+
+    textured = True
+    for depth in (10, 14):
+        left, right = line(a-1-depth), line(b+depth)
+        aligned = matches(left, right)
+        if aligned < .55*len(along):
+            return False, False
+        # A nearly solid background matches even after a spatial shift.
+        shift = len(along)//3
+        control = matches(left, right[shift:]+right[:shift])
+        textured &= aligned-control >= .3*len(along)
+    return True, textured
+
+
 def _continuous_scene(image, grid):
     if min(image.size) < 96:
         return False
@@ -1169,7 +1222,16 @@ def _continuous_scene(image, grid):
         return False
     aligned = [0, 0]
     textured = dark_count = related = muted = total = 0
-    for vertical, a, b, lo, hi in _adjacent_edges(boxes):
+    matching = detailed = 0
+    for vertical, a, b, lo, hi in _adjacent_edges(boxes, minimum=0):
+        if len(boxes) <= 6:
+            similar, distinctive = _matching_depths(image, vertical, a, b, lo, hi)
+            matching += similar
+            detailed += distinctive
+            if matching >= 2 and detailed:
+                return True
+        if b-a < 2:
+            continue
         dark, scores = _strip_evidence(image, vertical, a, b, lo, hi)
         total += 1
         dark_count += dark

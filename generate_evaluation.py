@@ -124,11 +124,42 @@ def generate_pairs(folder, *, cohort=0):
     (folder / 'cases.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
 
 
+def generate_stacks(folder, *, cohort=0):
+    """One large strip and a nested stack of three or four photographs."""
+    folder.mkdir(parents=True, exist_ok=False)
+    cases = []
+    for index in range(48*cohort, 48*(cohort+1)):
+        rng = Random(f'multi38-{index}')
+        w, h = rng.randrange(620, 741), rng.randrange(640, 781)
+        row, col = rng.randrange(200, 280), rng.randrange(230, 360)
+        gap = rng.randint(5, 11)
+        sheet = Image.new('RGB', (w, h), rng.choice(['#eeeeee', '#242424', '#916143', 'white']))
+        boxes = [(0, 0, w, row), (0, row+gap, col, h)]
+        count = 3+(index//2)%2
+        for i in range(count):
+            top = row+gap+(h-row)*i//count
+            end = row+(h-row)*(i+1)//count
+            boxes.append((col+gap, top, w, end))
+        for a, b, c, d in boxes:
+            sheet.paste(scene((c-a, d-b), rng), (a, b))
+        if index % 2:
+            sheet = sheet.transpose(Image.Transpose.TRANSPOSE)
+            boxes = sorted(((y, x, b, r) for x, y, r, b in boxes),
+                           key=lambda rect: (rect[1], rect[0]))
+        name = f'stack-{index}' + ('.png' if index % 8 < 4 else '.jpg')
+        sheet.save(folder / name, quality=88)
+        cases.append(dict(file=name, boxes=boxes, source=name,
+                          split='dev' if index % 48 < 24 else 'validation'))
+    (folder / 'cases.json').write_text(json.dumps(cases, indent=2), encoding='utf-8')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--cohort', type=int, choices=range(100), metavar='0..99', default=0)
-    parser.add_argument('--pairs', action='store_true', help='paired window and collage controls')
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument('--stacks', action='store_true', help='five and six-panel nested sheets')
+    kind.add_argument('--pairs', action='store_true', help='paired window and collage controls')
     args = parser.parse_args()
-    builder = generate_pairs if args.pairs else generate
+    builder = generate_stacks if args.stacks else generate_pairs if args.pairs else generate
     builder(args.folder, cohort=args.cohort)
