@@ -1740,6 +1740,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(second.result)
 
     def test_next_review_cycles_without_changing_checks(self):
+        from batch import pixel_digest
         from worklist import GridOverride
         app = self.app
         other = self.folder / 'done.png'
@@ -1762,8 +1763,11 @@ class WorkspaceTests(unittest.TestCase):
             with patch('app.GridDialog') as dialog:
                 dialog.return_value.restore = False
                 dialog.return_value.result = GridOverride(0, 1)
+                dialog.return_value.review_digest = pixel_digest(app.image)
                 app.adjust_current()
+            self.wait_preview()
             self.assertEqual(item.state, '대기')
+            self.assertEqual(item.review_digest, pixel_digest(app.image))
         self.root.update()
         self.assertFalse(app.review_btn.winfo_ismapped())
         self.assertTrue(app.list_title.winfo_ismapped())
