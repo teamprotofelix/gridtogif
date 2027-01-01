@@ -612,6 +612,12 @@ def _frame_spans(image, xs, ys):
                 if depth and not partial and hits > 16 and depth+1 < limit:
                     partial = True
                     continue
+                # A gradual sky gradient can leave the colour tolerance
+                # without a real border. Require an actual transition.
+                inner = pos + (1 if reverse else -1) * min(2, depth)
+                if depth and sum(_distance(pixels[i, pos][:3], pixels[i, inner][:3]) >= 12
+                                 for i in range(64)) < 10:
+                    return 0
                 return depth
         return 0
 
@@ -747,6 +753,100 @@ def _nested_panels(image, boxes, vertical, separator):
     return result
 
 
+def _band_candidate(image, vertical, a, b, lo, hi):
+    """Look for a uniform strip ending at a second, weaker transition."""
+    # Sample along a separator, never across its width. Ignore the junctions
+    # at either end where JPEG chroma bleed is strongest.
+    if hi-lo < 48 or b-a > 24:
+        return None
+    lo += 4
+    hi -= 4
+    pad = 14
+    box = (a-pad, lo, b+pad, hi) if vertical else (lo, a-pad, hi, b+pad)
+    length = b-a+2*pad
+    strip = image.resize((length, 48) if vertical else (48, length),
+                         Image.Resampling.NEAREST, box=box).convert('RGB')
+    if vertical:
+        strip = strip.transpose(Image.Transpose.TRANSPOSE)
+    pixels = strip.load()
+
+    def line(pos):
+        return [pixels[i, pos-a+pad] for i in range(48)]
+
+    if b-a >= 3:
+        stats = ImageStat.Stat(strip.crop((0, pad+1, 48, length-pad-1)))
+        if max(stats.stddev) <= 15:
+            return a, b, stats.mean
+        return None
+
+    def probe(start, step):
+        # Avoid using the blended first row as the colour reference.
+        core = line(start+step)
+        color = tuple(sorted(ch)[24] for ch in zip(*core))
+        if sum(_distance(p, color) <= 18 for p in core) < 42:
+            return None
+        # A textured first line belongs to the photo, not to a separator.
+        if sum(_distance(p, color) <= 55 for p in line(start)) < 32:
+            return None
+        for depth in range(2, 13):
+            pos = start+step*depth
+            sample = line(pos)
+            if sum(_distance(p, color) <= 25 for p in sample) >= 36:
+                continue
+            if depth < 3:
+                return None
+            outside = line(pos+step)
+            if sum(_distance(p, color) >= 32 for p in outside) < 32:
+                return None
+            inside = line(pos-step)
+            if sum(_distance(p, q) >= 18 for p, q in zip(inside, outside)) < 24:
+                return None
+            return depth
+        return None
+
+    candidates = []
+    for start, step in ((a, 1), (b-1, -1)):
+        depth = probe(start, step)
+        if depth:
+            left, right = (a, a+depth) if step > 0 else (b-depth, b)
+            stats = ImageStat.Stat(strip.crop((0, left-a+pad+1, 48, right-a+pad-1)))
+            if max(stats.stddev) <= 16:
+                candidates.append((left, right, stats.mean))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _refine_bands(image, boxes, xs, ys, seams):
+    """Require a perpendicular, colour-matched band at a T or crossing."""
+    if not any(b-a < 3 for _, a, b, _, _ in seams):
+        return boxes, xs, ys
+    bands = {}
+    for seam in seams:
+        candidate = _band_candidate(image, *seam)
+        if candidate:
+            bands[seam] = candidate
+    refined = [list(box) for box in boxes]
+    for (vertical, a, b, lo, hi), (left, right, color) in bands.items():
+        if (a, b) == (left, right):
+            continue
+        if not any(v != vertical and lo <= y and x <= hi and start <= b and a <= end
+                   and _distance(color, ink) <= 24
+                   for (v, x, y, start, end), (_, _, ink) in bands.items()):
+            continue
+        axis = 0 if vertical else 1
+        for box in refined:
+            if box[1-axis] >= lo and box[3-axis] <= hi:
+                if box[axis+2] == a:
+                    box[axis+2] = left
+                if box[axis] == b:
+                    box[axis] = right
+    if any(min(r-x, b-y) < 24 for x, y, r, b in refined):
+        return boxes, xs, ys
+    if min(len(xs), len(ys)) > 1:
+        xs = tuple((x, r) for x, _, r, _ in refined[:len(xs)])
+        ys = tuple((y, b) for _, y, _, b in refined[::len(xs)])
+    return [tuple(box) for box in refined], xs, ys
+
+
 def _reject_scene(trace, reason, image=None, boxes=None):
     if trace is not None:
         rejected = Collage(image.size, tuple(boxes)) if boxes else None
@@ -762,9 +862,13 @@ def _scene_layout(image, *, refine=True, trace=None):
     if image.getchannel('A').getextrema()[0] != 255:
         return _reject_scene(trace, '투명 영역이 있습니다.')
 
+    seams = []
+
     def spans(box, vertical):
         lo, hi = (box[0], box[2]) if vertical else (box[1], box[3])
         cuts = _seams(image, box, vertical)
+        start, end = (box[1], box[3]) if vertical else (box[0], box[2])
+        seams.extend((vertical, a, b, start, end) for a, b in cuts)
         return tuple(zip([lo]+[b for a, b in cuts], [a for a, b in cuts]+[hi]))
 
     full = (0, 0, w, h)
@@ -794,6 +898,8 @@ def _scene_layout(image, *, refine=True, trace=None):
         vertical = len(xs) > 1
         axis = xs if vertical else ys
         boxes = _nested_panels(image, boxes, vertical, (axis[0][1], axis[1][0]))
+    if refine and 3 <= len(boxes) <= 144:
+        boxes, xs, ys = _refine_bands(image, boxes, xs, ys, seams)
     return _validated_scene(image, boxes, xs, ys, trace)
 
 
