@@ -1,4 +1,5 @@
 """Exercise the real UI, preview workers, encoders and decoders in an isolated process."""
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,7 +31,7 @@ def check_layout(app):
             root.update()
             if not tab.instate(['selected']):
                 raise RuntimeError(f'Ctrl+{i+1} failed')
-            for button in app.tabs:
+            for button in [*app.tabs, app.record_btn]:
                 visible(button)
             if i < 2:
                 for button in [*app.actions, app.options_btn, app.adjust_btn, app.single_btn,
@@ -86,30 +87,35 @@ def check_outputs(app, folder):
             raise RuntimeError(f'Save did not start in {app.task.get()}')
         wait(lambda: not app.busy)
 
-    def verify(path, fmt, size, frames=1):
+    def verify(path, fmt, size, frames=1, expected=None):
         with Image.open(path) as output:
             if (output.format, output.size, output.n_frames) != (fmt, size, frames):
                 raise RuntimeError(f'Unexpected output {path}: {output.format}, {output.size}, {output.n_frames}')
             for index in range(frames):
                 output.seek(index)
                 output.load()
-                if frames > 1 and output.convert('RGB').getpixel((32, 24)) != image.getpixel(
-                        (32+68*(index % 2), 24+52*(index // 2))):
-                    raise RuntimeError(f'Frame order {path}, index {index}')
+                if frames > 1:
+                    if output.info.get('duration') != 200:
+                        raise RuntimeError(f'Frame duration {path}, index {index}')
+                    expected = crops[index]
+                if output.convert('RGBA').tobytes() != expected.convert('RGBA').tobytes():
+                    raise RuntimeError(f'Pixel mismatch {path}, index {index}')
 
+    crops = [image.crop((x, y, x+64, y+48)) for y in (0, 52) for x in (0, 68)]
     app.select_tab(0)
     app.add_files([source])
     wait(lambda: app.preview_digest and len(app.order) == 4)
     save(app.single_btn)
     item = app.work.items[app.current]
-    verify(item.result, 'GIF', (64, 48), 4)
+    animated = item.result
+    verify(animated, 'GIF', (64, 48), 4)
     app.select_tab(1)
     wait(lambda: app.visual_key and app.visual_key.settings.output == 'photos')
     save(app.single_btn)
     if len(item.photo_paths) != 4:
         raise RuntimeError('Missing split photos')
-    for path in item.photo_paths:
-        verify(path, 'PNG', (64, 48))
+    for path, crop in zip(item.photo_paths, crops):
+        verify(path, 'PNG', (64, 48), expected=crop)
     app.select_tab(2)
     app.sequence.add(item.photo_paths)
     wait(lambda: app.sequence.frames and not app.sequence.save_btn.instate(['disabled']))
@@ -119,13 +125,39 @@ def check_outputs(app, folder):
     app.thumbnails.add([source])
     app.thumbnails.limit.set('66')
     save(app.thumbnails.save_btn)
-    verify(folder/'테스트 사진_thumbnail.png', 'PNG', (66, 50))
+    thumbnail = folder/'테스트 사진_thumbnail.png'
+    expected = image.convert('RGBA')
+    expected.thumbnail((66, 66), Image.Resampling.LANCZOS)
+    verify(thumbnail, 'PNG', (66, 50), expected=expected)
+
+    # Include the new recovery menu in the frozen application test.
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, sha256(p.read_bytes()).digest())
+                for p in folder.iterdir() if p.suffix in ('.gif', '.png')}
+
+    before = snapshot()
+    if len(before) != 8 or not app.checkpoint():
+        raise RuntimeError('Unexpected file count or checkpoint failure')
+    paths = item.photo_paths
+    app.thumbnails.clear(reset=True)
+    app.sequence.clear(reset=True)
+    app.clear(reset=True)
+    app.restore_workspace()
+    root.update()
+    restored = app.work.items[app.current]
+    if (restored.state != '완료' or restored.photo_paths != paths or app.sequence.paths != list(paths)
+            or app.thumbnails.results[source].output != thumbnail or snapshot() != before):
+        raise RuntimeError('Recovery changed results or lost work')
+    app.delete_workspace()
+    if app.record_path.exists() or app.recording.get():
+        raise RuntimeError('Recovery deletion failed')
 
 
 def run(percent):
     if percent not in (100, 125, 150):
         raise ValueError('Unsupported scale')
     errors = []
+    messagebox.askyesno = lambda *a, **kw: True
     messagebox.showinfo = lambda *a, **kw: None
     messagebox.showerror = messagebox.showwarning = lambda *a, **kw: errors.append(str(a))
     root = tk.Tk()
@@ -137,10 +169,16 @@ def run(percent):
             root.update()
             ready = time.time()
             check_layout(app)
+            # Exercise a live Tk scale change too. This is not an OS DPI event.
+            for target in (150 if percent != 150 else 100, percent):
+                root.tk.call('tk', 'scaling', target/75)
+                root.update()
+                check_layout(app)
             check_outputs(app, Path(tmp))
             if errors:
                 raise RuntimeError(errors)
         finally:
             app.close()
     with Path('check.json').open('x', encoding='utf-8') as report:
-        json.dump(dict(ready=ready, scale=percent, tabs=4, outputs=7), report)
+        json.dump(dict(ready=ready, scale=percent, tabs=4, outputs=7, recovery=True, pixels=True,
+                       frame_ms=200, tk_scale_switch=True), report)

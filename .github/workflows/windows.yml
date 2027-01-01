@@ -43,13 +43,15 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: GridToGIF-Windows-x64
-          path: dist/GridToGIF-Windows-x64.zip
+          path: |
+            dist/GridToGIF-Windows-x64.zip
+            dist/GridToGIF-Windows-x64.sha256
           if-no-files-found: error
           compression-level: 0
 
   portable-check:
     needs: portable
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -65,4 +67,25 @@ jobs:
         with:
           name: GridToGIF-Windows-report
           path: dist/GridToGIF-Windows-x64.json
+          if-no-files-found: error
+
+  portable-isolated:
+    needs: portable
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: check_portable.ps1
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: GridToGIF-Windows-x64
+          path: dist
+      - shell: pwsh
+        run: ./check_portable.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GridToGIF-Windows-2022-report
+          path: dist/GridToGIF-Windows-2022.json
           if-no-files-found: error

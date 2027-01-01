@@ -862,6 +862,18 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertTrue(button.winfo_ismapped(), button['text'])
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(), button['text'])
 
+    def test_compact_tab_titles_leave_room_for_recovery(self):
+        app = self.app
+        original = [tab['text'] for tab in app.tabs]
+        self.root.geometry('850x610')
+        self.root.update()
+        self.assertEqual([tab['text'] for tab in app.tabs],
+                         ['콜라주 → GIF', '콜라주 분할', '사진 → GIF', '썸네일'])
+        self.assertGreaterEqual(app.record_btn.winfo_width(), app.record_btn.winfo_reqwidth())
+        self.root.geometry('1120x760')
+        self.root.update()
+        self.assertEqual([tab['text'] for tab in app.tabs], original)
+
     def test_timer_changes_preserve_frame_and_position(self):
         app = self.app
         app.add_files(self.paths)
