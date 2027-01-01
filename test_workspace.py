@@ -69,6 +69,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotEqual(app.layout.boxes, boxes)
         self.assertEqual(app.vars['cols'].get(), '2')
 
+    def test_preview_decision_reaches_both_export_workers(self):
+        from test_measured import sheet
+        app = self.app
+        image, boxes = sheet((2, 4), (3,), (1, 2, 3, 4))
+        image.save(self.paths[0])
+        app.add_files(self.paths[:1])
+        self.wait_preview()
+        with patch('batch.analyze', side_effect=AssertionError) as detect:
+            app.single_btn.invoke()
+            self.wait_batch()
+            item = app.work.items[app.current]
+            self.assertEqual(item.state, '완료')
+            app.select_tab(1)
+            self.wait_preview()
+            with patch('app.filedialog.askdirectory', return_value=str(self.folder)):
+                app.save_btn.invoke()
+                self.wait_batch()
+            self.assertEqual(len(item.photo_paths), len(boxes))
+            detect.assert_not_called()
+
     def test_auto_transfer_and_real_choice_dialog(self):
         from test_measured import sheet
         from tkinter import Toplevel
@@ -1081,16 +1101,16 @@ class WorkspaceTests(unittest.TestCase):
         app.add_files(self.paths)
         started, release = Event(), Event()
 
-        def pause(jobs, notify, stop):
+        def pause(jobs, notify, stop, **kwargs):
             def forward(update):
                 notify(update)
                 if update.frame == 1:
                     started.set()
                     release.wait(5)
-            run_jobs(jobs, forward, stop)
+            run_jobs(jobs, forward, stop, **kwargs)
 
         with patch('app.filedialog.askdirectory', return_value=str(self.folder)), \
-             patch('app.run_jobs', pause):
+             patch('export_events.run_jobs', pause):
             app.mode_buttons[1].invoke()
             app.save_checked()
             self.assertTrue(started.wait(3))
@@ -1926,9 +1946,9 @@ class WorkspaceTests(unittest.TestCase):
         pair = Collage(image.size, (boxes[0], (170, 0, 360, 360)))
         conflict = Assessment(Confidence.REVIEW, '경계 확인', pair,
                               alternative=Collage(image.size, boxes))
-        self.app.add_files(self.paths[:1])
-        self.wait_preview()
         with patch('batch.assess_unified', return_value=conflict):
+            self.app.add_files(self.paths[:1])
+            self.wait_preview()
             self.app.single_btn.invoke()
             self.wait_batch()
 

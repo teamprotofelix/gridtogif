@@ -5,9 +5,10 @@ from threading import Condition, Thread
 
 from PIL import Image, ImageDraw
 
-from batch import Settings, analyze, detected_settings, pixel_digest
+from batch import Settings, analyze, detected_settings
+from decisions import DecisionCache, pixel_digest
 from guides import Confidence
-from gif_grid import Layout, load_image, make_frame, output_size
+from gif_grid import Layout, source_identity, load_image, make_frame, output_size
 
 
 class ReviewChanged(ValueError):
@@ -44,11 +45,6 @@ class Preview:
     digest: bytes | None
 
 
-def source_identity(path):
-    stat = path.stat()
-    return path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
-
-
 def fit(size, box):
     scale = min(1, *(max(1, bound - 12) / side for side, bound in zip(size, box)))
     return tuple(max(1, round(side * scale)) for side in size)
@@ -71,7 +67,8 @@ def source_overlay(image, layout, size, included=None):
 
 
 class PreviewCache:
-    def __init__(self):
+    def __init__(self, decisions=None):
+        self.decisions = decisions or DecisionCache()
         self.file_key = self.source_key = self.frame_key = None
         self.frames = {}
 
@@ -97,7 +94,11 @@ class PreviewCache:
                 digest = self.digest
         elif request.automatic:
             if request.collage not in self.assessments:
-                self.assessments[request.collage] = analyze(self.original, request.collage)
+                hit = self.decisions.lookup(identity, request.collage, self.original, self.digest)
+                if hit:
+                    self.assessments[request.collage], self.digest = hit
+                else:
+                    self.assessments[request.collage] = analyze(self.original, request.collage)
             result = self.assessments[request.collage]
             if result.grid is None:
                 hint = result.confidence.value + ' · 수동 예시'
@@ -120,6 +121,7 @@ class PreviewCache:
                     if self.digest is None:
                         self.digest = pixel_digest(self.original)
                     digest = self.digest
+                    self.decisions.remember(identity, request.collage, digest, result)
         layout, order = settings.plan(self.original)
         size = layout.size if settings.output == 'photos' else output_size(layout.size, settings.max_side)
         source_size = fit(self.original.size, request.source_box)
@@ -127,7 +129,9 @@ class PreviewCache:
         if self.source_key != (layout, source_size, included):
             self.source, self.coords = source_overlay(self.original, layout, source_size, included)
             self.source_key = (layout, source_size, included)
-        frame_size = fit(output_size(size, 420), request.frame_box)
+        # A reversed or longer order may eventually populate every tile.
+        bound = min(420, int((12_000_000 / len(layout.boxes)) ** .5))
+        frame_size = fit(output_size(size, bound), request.frame_box)
         key = (layout, frame_size, settings.background)
         if self.frame_key != key:
             self.frames.clear()
@@ -146,7 +150,8 @@ class PreviewWorker:
         self.condition = Condition()
         self.generation = 0
         self.pending = self.result = None
-        self.cache = PreviewCache()
+        self.decisions = DecisionCache()
+        self.cache = PreviewCache(self.decisions)
         self.closed = False
         self.thread = Thread(target=self._run, name='preview', daemon=True)
         self.thread.start()
@@ -157,7 +162,7 @@ class PreviewWorker:
             self.pending = self.result = None
             if clear:
                 # Detach the cache even if the worker is still using it.
-                self.cache = PreviewCache()
+                self.cache = PreviewCache(self.decisions)
 
     def submit(self, request):
         with self.condition:

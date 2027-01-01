@@ -86,6 +86,24 @@ class MeasuredGrid:
         return None
 
 
+class InputChanged(ValueError):
+    """Do not publish a staged output if its source changed during encoding."""
+
+
+def source_identity(path):
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
+
+
+def verify_input(identity):
+    try:
+        if source_identity(identity[0]) == identity:
+            return
+    except OSError:
+        pass
+    raise InputChanged('저장 중 원본이 변경되거나 사라졌습니다. 원본을 다시 확인하세요.')
+
+
 def load_image(path):
     with Image.open(path) as source:
         if getattr(source, 'n_frames', 1) != 1:
@@ -237,10 +255,12 @@ def encode_gif(temp, frames, infinite):
 
 
 def save_gif(image, layout, order, path, duration=200, max_side=0,
-             infinite=True, background='white', progress=None, *, overwrite=True):
+             infinite=True, background='white', progress=None, *, overwrite=True, expected=None):
     target = Path(path)
     with staged_output(target.parent) as temp:
         size = write_gif(image, layout, order, temp, duration, max_side, infinite, background, progress)
+        if expected is not None:
+            verify_input(expected)
         if overwrite:
             os.replace(temp, target)
         else:

@@ -1,4 +1,5 @@
 """Ordered export items independent of Tk."""
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
@@ -101,9 +102,12 @@ class WorkList:
             added += 1
         return added, duplicates
 
+    def labels(self):
+        # Rebuild once when the list changes, not on every frame or state update.
+        counts = Counter(i.path.name.casefold() for i in self.items.values())
+        return {i.id: (f'{i.path.parent.name} / {i.path.name}'
+                       if counts[i.path.name.casefold()] > 1 else i.path.name)
+                for i in self.items.values()}
+
     def label(self, item):
-        path = item.path
-        if any(other is not item and other.path.name.casefold() == path.name.casefold()
-               for other in self.items.values()):
-            return f'{path.parent.name} / {path.name}'
-        return path.name
+        return self.labels()[item.id]
